@@ -102,6 +102,9 @@ def test_json_mode_survives_real_agent_tool_loop(monkeypatch, stage):
     from app.morning_report.graph.subagents import LangChainSubagentRunner
     from app.morning_report.config import MRSettings
     monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    selected_model = "fixture-morning-model"
+    monkeypatch.setenv("PH_MR_DASHSCOPE_MODEL", selected_model)
+    monkeypatch.delenv("PH_MR_DASHSCOPE_BASE_URL", raising=False)
     runner = LangChainSubagentRunner(MRSettings())
     runner.configure_context({"daily_pending": [{"source_id": "daily_tasks:1", "title": "项目", "done": False}]}, None)
     response = {"status": "finished"}
@@ -115,6 +118,7 @@ def test_json_mode_survives_real_agent_tool_loop(monkeypatch, stage):
         assert route.call_count == 2
         for call in route.calls:
             body = json.loads(call.request.content)
+            assert body["model"] == selected_model
             assert body["response_format"] == {"type": "json_object"}
             assert body["enable_thinking"] is False
         assert runner.last_tool_calls[stage] == 1
