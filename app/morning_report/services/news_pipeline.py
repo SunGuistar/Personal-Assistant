@@ -127,6 +127,13 @@ def content_hash(title: str, source_url: str) -> str:
     return hashlib.sha1(norm).digest().hex()
 
 
+def entry_key(collect_run_id: int, category: str, position: int, title: str, url: str) -> str:
+    """独立资讯条目的稳定身份；同一采集内按类别与顺序区分同标题/同链接条目。"""
+
+    raw = f"{collect_run_id}|{category}|{position}|{title}|{url}".encode("utf-8")
+    return hashlib.sha1(raw).hexdigest()[:32]
+
+
 def _bigrams(text: str) -> set[str]:
     t = "".join(ch for ch in text if not ch.isspace())
     return {t[i:i + 2] for i in range(len(t) - 1)} or ({t} if t else set())
@@ -308,6 +315,7 @@ def run_collect(mr: Session, run_id: int, cancel_token=None, *, allow_network: b
             source_name=row.source_name, source_url=row.source_url, published_at=row.published_at,
             content_hash=row.content_hash, dedupe_status="unique",
             raw_ref=row.raw_ref, is_important=row.is_important,
+            entry_key=row.entry_key or f"news:{row.id}",
         ) for row in rows]
 
     # V3 不对资讯去重：国内/国际保留榜单顺序，AI 保留日报展示顺序，独立条目分别保存。
@@ -323,15 +331,15 @@ def run_collect(mr: Session, run_id: int, cancel_token=None, *, allow_network: b
         if category in reused_items:
             items.extend(reused_items[category])
             continue
-        items.extend(
-            NewsItem(
-                run_id=run_id, category=c.category, title=c.title[:500], summary=c.summary,
-                source_name=c.source_name, source_url=c.source_url, published_at=c.published_at,
-                content_hash=content_hash(c.title, c.source_url),
-                dedupe_status="unique", raw_ref={**c.raw, "adapter": c.adapter},
-            )
-            for c in fresh_by_category[category]
-        )
+        for position, candidate in enumerate(fresh_by_category[category]):
+            items.append(NewsItem(
+                run_id=run_id, category=candidate.category, title=candidate.title[:500],
+                summary=candidate.summary, source_name=candidate.source_name,
+                source_url=candidate.source_url, published_at=candidate.published_at,
+                content_hash=content_hash(candidate.title, candidate.source_url),
+                dedupe_status="unique", raw_ref={**candidate.raw, "adapter": candidate.adapter},
+                entry_key=entry_key(run_id, category, position, candidate.title, candidate.source_url),
+            ))
     counts_final = {
         category: len(reused_items.get(category, [])) + len(fresh_by_category[category])
         for category in SOURCE_ADAPTERS
@@ -349,11 +357,13 @@ def run_collect(mr: Session, run_id: int, cancel_token=None, *, allow_network: b
     for category, title in (("domestic", "国内"), ("international", "国际")):
         if counts_final[category] < 10:
             notes.append(f"{title}官方榜单候选仅 {counts_final[category]} 条，不用其他来源或重复条目补位")
-    # 同一来源新闻重新采集时继承用户星标，不参与模型筛选或清理。
-    hashes = [item.content_hash for item in items]
+    # 重新采集的新条目按内容继承历史星标；复用副本保留各条目自身状态。
+    reused_objects = {id(item) for rows in reused_items.values() for item in rows}
+    fresh = [item for item in items if id(item) not in reused_objects]
+    hashes = [item.content_hash for item in fresh]
     important_hashes = set(mr.execute(select(NewsItem.content_hash).where(
         NewsItem.content_hash.in_(hashes), NewsItem.is_important.is_(True))).scalars()) if hashes else set()
-    for item in items:
+    for item in fresh:
         item.is_important = item.content_hash in important_hashes
     mr.add_all(items)
     mr.flush()

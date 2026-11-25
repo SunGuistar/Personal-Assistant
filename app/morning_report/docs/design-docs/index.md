@@ -10,3 +10,4 @@
 - [T09 用资讯标题和公开社区资料补充建议依据](community-research.md)
 - [T10 按实际内容决定发布或未发布](publication-rule.md)
 - [T11 下载指定历史版本及其展开依据](markdown-download.md)
+- [T12 按资讯条目收藏并拆分旧共享收藏](entry-favorites.md)

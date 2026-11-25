@@ -233,6 +233,7 @@ export interface NewsReference {
   title: string;
   source_url: string | null;
   content_hash: string | null;
+  entry_key?: string | null;
   category: string;
   is_important: boolean;
 }
@@ -250,7 +251,7 @@ export function useNewsImportance() {
     onSuccess: (updated) => {
       qc.setQueriesData<{ items: NewsReference[] }>({ queryKey: ["morning", "report-news"] }, (old) =>
         old ? { items: old.items.map((item) => item.id === updated.id ||
-          (updated.content_hash && item.content_hash === updated.content_hash)
+          (updated.entry_key && item.entry_key === updated.entry_key)
           ? { ...item, is_important: updated.is_important } : item) } : old);
       void qc.invalidateQueries({ queryKey: ["morning", "report-news"] });
       void qc.invalidateQueries({ queryKey: ["morning", "favorites"] });

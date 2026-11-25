@@ -117,6 +117,52 @@ def _v9_community_search_cache(engine) -> None:
     CommunitySearchCache.__table__.create(engine, checkfirst=True)
 
 
+def split_legacy_favorites(engine) -> None:
+    """旧共享收藏按资讯条目拆分：每条继承原收藏、备注与重点，随后独立修改。"""
+
+    from sqlalchemy import inspect
+
+    inspector = inspect(engine)
+    if not inspector.has_table("news_items"):
+        return
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE news_items SET entry_key = 'news:' || id WHERE entry_key IS NULL"))
+        if not inspector.has_table("news_favorite_settings"):
+            return
+        columns = {c["name"] for c in inspector.get_columns("news_items")}
+        if "content_hash" in columns:
+            conn.execute(text(
+                "INSERT OR IGNORE INTO news_favorite_settings "
+                "(news_key, note, is_highlighted, created_at, updated_at) "
+                "SELECT 'entry:' || n.entry_key, s.note, s.is_highlighted, s.created_at, s.updated_at "
+                "FROM news_items n JOIN news_favorite_settings s "
+                "ON s.news_key = 'hash:' || n.content_hash "
+                "WHERE n.content_hash IS NOT NULL AND n.entry_key IS NOT NULL"
+            ))
+        conn.execute(text(
+            "INSERT OR IGNORE INTO news_favorite_settings "
+            "(news_key, note, is_highlighted, created_at, updated_at) "
+            "SELECT 'entry:' || n.entry_key, s.note, s.is_highlighted, s.created_at, s.updated_at "
+            "FROM news_items n JOIN news_favorite_settings s ON s.news_key = 'id:' || n.id "
+            "WHERE n.entry_key IS NOT NULL"
+        ))
+
+
+def _v10_news_entry_keys(engine) -> None:
+    from sqlalchemy import inspect
+
+    inspector = inspect(engine)
+    if not inspector.has_table("news_items"):
+        return
+    columns = {c["name"] for c in inspector.get_columns("news_items")}
+    with engine.begin() as conn:
+        if "entry_key" not in columns:
+            conn.execute(text("ALTER TABLE news_items ADD COLUMN entry_key VARCHAR(64)"))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_news_items_entry_key ON news_items (entry_key)"))
+    split_legacy_favorites(engine)
+
+
 MIGRATIONS: list[tuple[int, str, object]] = [
     (1, "init_core_tables", _v1_init),
     (2, "run_stages", _v2_run_stages),
@@ -127,6 +173,7 @@ MIGRATIONS: list[tuple[int, str, object]] = [
     (7, "personal_context_cache", _v7_personal_context_cache),
     (8, "run_evaluation_tier", _v8_run_evaluation_tier),
     (9, "community_search_cache", _v9_community_search_cache),
+    (10, "news_entry_keys", _v10_news_entry_keys),
 ]
 
 

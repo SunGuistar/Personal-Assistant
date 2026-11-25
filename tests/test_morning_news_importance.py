@@ -15,7 +15,7 @@ def test_upgrade_old_database_preserves_news_and_defaults(tmp_path):
         conn.execute(text("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT)"))
         for version in (1, 2, 3):
             conn.execute(text("INSERT INTO schema_migrations (version) VALUES (:v)"), {"v": version})
-    assert db.run_migrations(engine) == [4, 5, 6, 7, 8, 9]
+    assert db.run_migrations(engine) == [4, 5, 6, 7, 8, 9, 10]
     assert db.run_migrations(engine) == []
     with engine.connect() as conn:
         assert conn.execute(text("SELECT title, is_important FROM news_items")).one() == ("old news", 0)
@@ -23,7 +23,7 @@ def test_upgrade_old_database_preserves_news_and_defaults(tmp_path):
     engine.dispose()
 
 
-def test_mark_unmark_persist_and_duplicate_sync(fclient):
+def test_mark_unmark_keeps_independent_entries_separate(fclient):
     sf = fclient.app.state.mr_session_factory
     with sf() as mr:
         first = NewsItem(run_id=1, category="ai", title="news", source_url="https://example.com/news", content_hash="same")
@@ -40,7 +40,8 @@ def test_mark_unmark_persist_and_duplicate_sync(fclient):
         assert response.status_code == 200 and response.json()["is_important"] is value
         with sf() as mr:
             assert mr.get(NewsItem, news_id).is_important is value
-            assert mr.get(NewsItem, duplicate_id).is_important is value
+            # 同标题同链接但身份独立的条目不受影响。
+            assert mr.get(NewsItem, duplicate_id).is_important is False
             assert mr.get(NewsItem, other_id).is_important is False
     assert fclient.patch(url, json={"is_important": "false"}).status_code == 422
     assert fclient.patch("/api/morning/news/999999/importance", json={"is_important": True}).status_code == 404

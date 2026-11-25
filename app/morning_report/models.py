@@ -69,7 +69,8 @@ class NewsItem(MRBase):
     collected_at = Column(String(32), default=_ts)
     is_important = Column(Boolean, nullable=False, default=False, server_default="0")
     content_status = Column(String(16), default="summary")
-    content_hash = Column(String(64), index=True)  # sha1(规范化标题+来源)，精确去重键
+    content_hash = Column(String(64), index=True)  # sha1(规范化标题+来源)，仅用于兼容与去重诊断
+    entry_key = Column(String(64), index=True)  # 独立资讯条目的稳定身份；复用副本共享（迁移 v10）
     event_group_id = Column(Integer, index=True)  # 同事件归组（保守，不删原始）
     dedupe_status = Column(String(20), default="unique")
     raw_ref = Column(JSON)  # 来源原始字段（AIHOT item / 归档行），便于追溯

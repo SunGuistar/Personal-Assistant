@@ -32,6 +32,21 @@ it.each([
   client.clear();
 });
 
+it("同标题独立收录条目分别显示并可独立编辑", async () => {
+  const items = [1, 2].map((id) => ({
+    id, title: "同一条资讯", summary: null, category: "ai", content_hash: "same",
+    entry_key: `e${id}`, is_important: true, note: `备注${id}`, is_highlighted: false,
+  }));
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ items }))));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><FavoriteMorningNews /></QueryClientProvider>);
+  await waitFor(() => expect(screen.getAllByText("同一条资讯")).toHaveLength(2));
+  expect(screen.getByText("笔记：备注1")).toBeInTheDocument();
+  expect(screen.getByText("笔记：备注2")).toBeInTheDocument();
+  expect(screen.getAllByRole("button", { name: "编辑笔记" })).toHaveLength(2);
+  client.clear();
+});
+
 it("收藏列表编辑笔记，重点星标独立置顶，取消重点仍保留收藏", async () => {
   const items = [1, 2].map(id => ({ id, title: `新闻${id}`, summary: id === 2 ? "新闻摘要内容" : null, category: "ai", content_hash: `h${id}`, is_important: true, note: "", is_highlighted: false }));
   let fail = false;
