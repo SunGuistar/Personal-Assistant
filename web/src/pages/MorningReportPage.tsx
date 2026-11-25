@@ -614,15 +614,19 @@ function HistoryModal({ date, versionNo, onClose }: {
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
-  const download = () => {
+  const download = async () => {
     if (!data) return;
-    const blob = new Blob([data.content_md], { type: "text/markdown;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `晨报-${data.report_date}-v${data.version_no}.md`;
-    a.click();
-    URL.revokeObjectURL(url);
+    try {
+      const response = await fetch(`/api/morning/report/${data.id}/markdown`);
+      if (!response.ok) return;
+      const text = await response.text();
+      const link = document.createElement("a");
+      link.href = `data:text/markdown;charset=utf-8,${encodeURIComponent(text)}`;
+      link.download = `晨报-${data.report_date}-v${data.version_no}.md`;
+      link.click();
+    } catch {
+      // 下载失败保持弹窗，不影响阅读
+    }
   };
 
   return (

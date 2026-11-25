@@ -204,6 +204,29 @@ describe("MorningReportPage", () => {
     expect(select).toHaveValue("medium");
   });
 
+  it("历史下载请求所选版本的 Markdown 并生成文件", async () => {
+    const base = makeFetchMock();
+    const requested: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/morning/report/1/markdown") {
+        requested.push(url);
+        return new Response("# 历史正文\n\n- 依据记录：daily_tasks:1", { status: 200 });
+      }
+      return base(input, init);
+    }));
+    const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    renderPage();
+    fireEvent.click(await screen.findByText("历史晨报"));
+    fireEvent.click(await screen.findByText("2026-11-10"));
+    const downloadButton = await screen.findByRole("button", { name: "下载 Markdown" });
+    await waitFor(() => expect(downloadButton).toBeEnabled());
+    fireEvent.click(downloadButton);
+    await waitFor(() => expect(requested).toContain("/api/morning/report/1/markdown"));
+    expect(anchorClick).toHaveBeenCalled();
+    anchorClick.mockRestore();
+  });
+
   it("发布后的工具栏只保留重新生成入口，停用重新组装和完整重算", async () => {
     renderPage();
     expect(await screen.findByRole("button", { name: "重新生成" })).toBeEnabled();

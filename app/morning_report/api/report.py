@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -63,6 +63,21 @@ def get_report(
             return None
         raise NotFoundError("报告不存在")
     return _version_out(v, mr)
+
+
+@router.get("/report/{version_id}/markdown")
+def download_markdown(version_id: int, mr: Session = Depends(get_mr_session)) -> Response:
+    """下载指定已发布版本的 Markdown：原文含已保存的依据、链接与评估原因。"""
+
+    version = mr.get(ReportVersion, version_id)
+    if version is None or version.status != "published":
+        raise NotFoundError("报告不存在")
+    filename = f"morning-report-{version.report_date}-v{version.version_no}.md"
+    return Response(
+        content=version.content_md or "",
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.get("/history")
