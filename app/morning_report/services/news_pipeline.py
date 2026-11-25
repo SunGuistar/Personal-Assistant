@@ -31,6 +31,46 @@ CST = timezone(timedelta(hours=8))
 EVENT_GROUP_THRESHOLD = 0.55
 # 旧策略已合并过独立条目，不能用于新报告。
 COLLECTION_STRATEGY = "cnn_official_hot10_v6_independent_ai_daily"
+# 类别 → 来源适配器名；采集摘要按适配器记录失败。
+SOURCE_ADAPTERS = {
+    "domestic": "chinanews_domestic",
+    "international": "chinanews_international",
+    "ai": "aihot",
+}
+SOURCE_LABELS = {"domestic": "国内", "international": "国际", "ai": "AI"}
+
+
+def valid_categories(mr: Session, collect_run_id: int) -> set[str]:
+    """该次采集中已完整取得、可在同日下次生成复用的类别。"""
+
+    summary = collection_summary(mr, collect_run_id)
+    if summary.get("collection_strategy") != COLLECTION_STRATEGY:
+        return set()
+    counts = saved_category_counts(mr, collect_run_id)
+    failures = summary.get("source_failures") or {}
+    gaps = summary.get("fetch_gaps") or {}
+    return {
+        category for category, adapter in SOURCE_ADAPTERS.items()
+        if category not in gaps and adapter not in failures and counts.get(category, 0) > 0
+    }
+
+
+def reusable_category_runs(mr: Session, report_date: str) -> dict[str, RunRecord]:
+    """同报告日内每类最新一份有效采集；较新的失败、取消或空采集不覆盖旧材料。"""
+
+    runs = mr.scalars(select(RunRecord).where(
+        RunRecord.run_date == report_date,
+        RunRecord.kind == "collect",
+        RunRecord.status.in_(("success", "degraded")),
+        select(NewsItem.id).where(NewsItem.run_id == RunRecord.id).exists(),
+    ).order_by(RunRecord.id.desc())).all()
+    selected: dict[str, RunRecord] = {}
+    for run in runs:
+        for category in valid_categories(mr, run.id):
+            selected.setdefault(category, run)
+        if len(selected) == len(SOURCE_ADAPTERS):
+            break
+    return selected
 
 
 def saved_category_counts(mr: Session, collect_run_id: int) -> dict[str, int]:
@@ -152,11 +192,13 @@ def _category_counts(items: list[NewsCandidate]) -> dict:
 
 
 def run_collect(mr: Session, run_id: int, cancel_token=None, *, allow_network: bool = True,
-                report_day_is_current=None) -> dict:
+                report_day_is_current=None,
+                reuse_categories: dict[str, RunRecord] | None = None) -> dict:
     """执行一期采集（run_record 已建好 pending）。返回覆盖摘要。
 
     cancel_token：源之间的协作式取消检查点（正在进行的 HTTP 请求自然完成后停止）。
     allow_network=False：跨午夜任务只登记缺口，不重新获取外部资讯。
+    reuse_categories：类别 → 同报告日来源采集，复用该类已取得资讯且不再请求对应来源。
     """
 
     from .cancel import GenerationCancelled, check_cancel
@@ -169,6 +211,13 @@ def run_collect(mr: Session, run_id: int, cancel_token=None, *, allow_network: b
     tracker.stage_started("collect", f"窗口 {run.window_start[:16]} ~ {run.window_end[:16]}")
     log_run(mr, run_id, "collect", f"开始采集，窗口 {run.window_start} ~ {run.window_end}")
 
+    reused: dict[str, RunRecord] = {}
+    for category, source_run in (reuse_categories or {}).items():
+        if (category in SOURCE_ADAPTERS and source_run is not None
+                and source_run.run_date == run.run_date
+                and category in valid_categories(mr, source_run.id)):
+            reused[category] = source_run
+
     notes: list[str] = []
     fetch_gaps: dict[str, str] = {}
     midnight_gaps = {
@@ -177,8 +226,9 @@ def run_collect(mr: Session, run_id: int, cancel_token=None, *, allow_network: b
         "ai": "已换日，未取得该报告日的 AIHOT 日报",
     }
     ranking_options = {"report_day_is_current": report_day_is_current} if report_day_is_current else {}
+    sources = {}
     if allow_network:
-        sources = {
+        all_sources = {
             "aihot": lambda: aihot.fetch_daily(run.run_date),
             "chinanews_domestic": lambda: chinanews.fetch_hot_ranked("domestic", run.window_start, run.window_end,
                                                                    cancel_check=lambda: check_cancel(cancel_token),
@@ -187,10 +237,22 @@ def run_collect(mr: Session, run_id: int, cancel_token=None, *, allow_network: b
                                                                         cancel_check=lambda: check_cancel(cancel_token),
                                                                         **ranking_options),
         }
+        for name, fn in all_sources.items():
+            category = "ai" if name == "aihot" else name.removeprefix("chinanews_")
+            if category not in reused:
+                sources[name] = fn
     else:
-        sources = {}
-        fetch_gaps.update(midnight_gaps)
+        for category, reason in midnight_gaps.items():
+            if category not in reused:
+                fetch_gaps[category] = reason
         notes.append("已换日，仅沿用原报告日已取得的材料，不重新获取外部资讯")
+
+    queried_categories = sorted(
+        "ai" if name == "aihot" else name.removeprefix("chinanews_") for name in sources)
+    if reused:
+        notes.append("复用同报告日已取得材料：" + "、".join(SOURCE_LABELS[c] for c in sorted(reused)))
+    if queried_categories:
+        notes.append("只补查缺失来源：" + "、".join(SOURCE_LABELS[c] for c in queried_categories))
 
     candidates: list[NewsCandidate] = []
     failures: dict[str, str] = {}
@@ -235,14 +297,49 @@ def run_collect(mr: Session, run_id: int, cancel_token=None, *, allow_network: b
              and c.category not in ("domestic", "international") and c.published_at is None]
     dropped = len(candidates) - len(windowed) - len(clues) - len(daily)
 
+    # 复用类别直接复制到新采集，保持原顺序；缺失类别按本次候选组装。
+    reused_items: dict[str, list[NewsItem]] = {}
+    for category, source_run in reused.items():
+        rows = mr.scalars(select(NewsItem).where(
+            NewsItem.run_id == source_run.id, NewsItem.category == category,
+        ).order_by(NewsItem.id)).all()
+        reused_items[category] = [NewsItem(
+            run_id=run_id, category=row.category, title=row.title, summary=row.summary,
+            source_name=row.source_name, source_url=row.source_url, published_at=row.published_at,
+            content_hash=row.content_hash, dedupe_status="unique",
+            raw_ref=row.raw_ref, is_important=row.is_important,
+        ) for row in rows]
+
     # V3 不对资讯去重：国内/国际保留榜单顺序，AI 保留日报展示顺序，独立条目分别保存。
-    domestic = sorted((c for c in windowed if c.category == "domestic"),
-                      key=lambda c: (c.raw.get("rank") or 10**9))
-    international = sorted((c for c in windowed if c.category == "international"),
-                           key=lambda c: (c.raw.get("rank") or 10**9))
-    ordered = domestic + international + daily + clues
-    if daily:
-        notes.append(f"AIHOT 当期日报成员 {len(daily)} 条按日报归属收录（日报窗口独立于原文发布时间）")
+    fresh_by_category = {
+        "domestic": sorted((c for c in windowed if c.category == "domestic"),
+                           key=lambda c: (c.raw.get("rank") or 10**9)),
+        "international": sorted((c for c in windowed if c.category == "international"),
+                                key=lambda c: (c.raw.get("rank") or 10**9)),
+        "ai": daily + clues,
+    }
+    items: list[NewsItem] = []
+    for category in ("domestic", "international", "ai"):
+        if category in reused_items:
+            items.extend(reused_items[category])
+            continue
+        items.extend(
+            NewsItem(
+                run_id=run_id, category=c.category, title=c.title[:500], summary=c.summary,
+                source_name=c.source_name, source_url=c.source_url, published_at=c.published_at,
+                content_hash=content_hash(c.title, c.source_url),
+                dedupe_status="unique", raw_ref={**c.raw, "adapter": c.adapter},
+            )
+            for c in fresh_by_category[category]
+        )
+    counts_final = {
+        category: len(reused_items.get(category, [])) + len(fresh_by_category[category])
+        for category in SOURCE_ADAPTERS
+    }
+
+    ai_daily_members = sum(1 for item in items if (item.raw_ref or {}).get("daily_member"))
+    if ai_daily_members:
+        notes.append(f"AIHOT 当期日报成员 {ai_daily_members} 条按日报归属收录（日报窗口独立于原文发布时间）")
     if "aihot" in failures:
         notes.append("AIHOT 最新日报不可用，本期 AI 标题列表缺失")
     if clues:
@@ -250,19 +347,8 @@ def run_collect(mr: Session, run_id: int, cancel_token=None, *, allow_network: b
     for source in failures:
         notes.append(f"{source} 获取失败，本期覆盖可能不足")
     for category, title in (("domestic", "国内"), ("international", "国际")):
-        count = sum(i.category == category for i in ordered)
-        if count < 10:
-            notes.append(f"{title}官方榜单候选仅 {count} 条，不用其他来源或重复条目补位")
-
-    items = [
-        NewsItem(
-            run_id=run_id, category=c.category, title=c.title[:500], summary=c.summary,
-            source_name=c.source_name, source_url=c.source_url, published_at=c.published_at,
-            content_hash=content_hash(c.title, c.source_url),
-            dedupe_status="unique", raw_ref={**c.raw, "adapter": c.adapter},
-        )
-        for c in ordered
-    ]
+        if counts_final[category] < 10:
+            notes.append(f"{title}官方榜单候选仅 {counts_final[category]} 条，不用其他来源或重复条目补位")
     # 同一来源新闻重新采集时继承用户星标，不参与模型筛选或清理。
     hashes = [item.content_hash for item in items]
     important_hashes = set(mr.execute(select(NewsItem.content_hash).where(
@@ -274,19 +360,37 @@ def run_collect(mr: Session, run_id: int, cancel_token=None, *, allow_network: b
     _group_events(mr, items)
     mr.commit()
 
+    per_source_out = dict(per_source)
+    for category, source_run in reused.items():
+        adapter = SOURCE_ADAPTERS[category]
+        old_summary = collection_summary(mr, source_run.id)
+        per_source_out[adapter] = (old_summary.get("per_source") or {}).get(
+            adapter, len(reused_items[category]))
+    raw_by_category = {category: len(reused_items.get(category, []))
+                       for category in SOURCE_ADAPTERS}
+    for category, count in _category_counts(candidates).items():
+        raw_by_category[category] += count
+    windowed_by_category = {category: len(reused_items.get(category, []))
+                            for category in SOURCE_ADAPTERS}
+    for category, count in _category_counts(windowed).items():
+        windowed_by_category[category] += count
+
     summary = {
         "window": f"{run.window_start} ~ {run.window_end}",
-        "per_source": per_source,
+        "reused_sources": sorted(reused),
+        "queried_sources": queried_categories,
+        "per_source": per_source_out,
         "collection_strategy": COLLECTION_STRATEGY,
         "coverage_notes": notes,
-        "raw_by_category": _category_counts(candidates),
-        "windowed_by_category": _category_counts(windowed),
-        "in_window": len(windowed),
+        "raw_by_category": raw_by_category,
+        "windowed_by_category": windowed_by_category,
+        "in_window": len(windowed) + len(reused_items.get("domestic", []))
+        + len(reused_items.get("international", [])),
         "clue_only": len(clues),
         "out_of_window_dropped": dropped,
         "duplicates_merged": 0,
         "saved_unique": len(items),
-        "ai_daily_members": sum(1 for i in items if (i.raw_ref or {}).get("daily_member")),
+        "ai_daily_members": ai_daily_members,
         "by_category": saved_category_counts(mr, run_id),
         "event_groups": len({i.event_group_id for i in items if i.event_group_id}),
         "source_failures": failures,
@@ -296,18 +400,29 @@ def run_collect(mr: Session, run_id: int, cancel_token=None, *, allow_network: b
     errors = category_errors(summary)
     summary["category_errors"] = errors
     log_run(mr, run_id, "collect", "采集完成", detail=summary)
+    if reused or queried_categories:
+        parts = []
+        if reused:
+            parts.append("复用" + "、".join(SOURCE_LABELS[c] for c in sorted(reused)))
+        if queried_categories:
+            parts.append("补查" + "、".join(SOURCE_LABELS[c] for c in queried_categories))
+        stage_summary = f"{'，'.join(parts)}，保存 {len(items)} 条"
+    else:
+        stage_summary = f"榜单及其他有效候选 {len(windowed)} 条，保存 {len(items)} 条"
     tracker.stage_completed("collect",
                             status="warning" if errors else "success", reason="；".join(errors.values()),
-                            summary=f"榜单及其他有效候选 {len(windowed)} 条，保存 {len(items)} 条",
-                            data={"in_window": len(windowed), "saved": len(items),
+                            summary=stage_summary,
+                            data={"in_window": summary["in_window"], "saved": len(items),
                                   "by_category": summary["by_category"],
+                                  "reused_sources": sorted(reused),
+                                  "queried_sources": queried_categories,
                                   "ai_daily_members": summary["ai_daily_members"],
                                   "duplicates_merged": 0, "event_groups": summary["event_groups"],
                                   "source_failures": failures, "fetch_gaps": fetch_gaps,
-                                  "category_errors": errors, "per_source": per_source,
+                                  "category_errors": errors, "per_source": per_source_out,
                                   "coverage_notes": notes,
-                                  "raw_by_category": summary["raw_by_category"],
-                                  "windowed_by_category": summary["windowed_by_category"]})
+                                  "raw_by_category": raw_by_category,
+                                  "windowed_by_category": windowed_by_category})
     run.finished_at = _now()
     if errors or failures or notes:
         run.status = "degraded"

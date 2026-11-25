@@ -138,12 +138,14 @@ def _latest_reusable_collect(mr: Session, report_date: str) -> RunRecord | None:
 
 
 def _start_collection(mr: Session, report_date: str, cancel_token, *,
-                      allow_network: bool = True, report_day_is_current=None) -> RunRecord:
+                      allow_network: bool = True, report_day_is_current=None,
+                      reuse_categories: dict[str, RunRecord] | None = None) -> RunRecord:
     collect = news_pipeline.create_collect_run(mr, report_date)
     try:
         news_pipeline.run_collect(mr, collect.id, cancel_token=cancel_token,
                                   allow_network=allow_network,
-                                  report_day_is_current=report_day_is_current)
+                                  report_day_is_current=report_day_is_current,
+                                  reuse_categories=reuse_categories)
     except GenerationCancelled:
         collect.status = "cancelled"
         collect.stop_reason = "用户主动停止"
@@ -153,6 +155,17 @@ def _start_collection(mr: Session, report_date: str, cancel_token, *,
         mr.commit()
         raise
     return mr.get(RunRecord, collect.id)
+
+
+def _collection_stage_summary(detail: dict, saved: int) -> str:
+    reused = detail.get("reused_sources") or []
+    queried = detail.get("queried_sources") or []
+    parts = []
+    if reused:
+        parts.append("复用" + "、".join(news_pipeline.SOURCE_LABELS[c] for c in reused))
+    if queried:
+        parts.append("补查" + "、".join(news_pipeline.SOURCE_LABELS[c] for c in queried))
+    return f"{'，'.join(parts) or '本期资讯'}（{saved} 条）"
 
 
 def run_generate(mr: Session, run_id: int, settings: MRSettings,
@@ -206,25 +219,43 @@ def run_generate(mr: Session, run_id: int, settings: MRSettings,
                                 data={"saved": len(c_rows), "collect_run_id": collect.id,
                                       "crossed_midnight": True,
                                       "by_category": news_pipeline.saved_category_counts(mr, collect.id)})
-    elif (collect is None or collect.status not in ("success", "degraded") or
-            news_pipeline.collection_needs_refresh(mr, collect.id) or
-            deps_override is None and not news_pipeline.collection_is_current(mr, collect.id)):
-        log_run(mr, run_id, "generate", "本期采集不存在、资讯缺失或策略已更新，执行采集", level="warning")
-        collect = _start_collection(mr, run.run_date, cancel_token,
-                                    report_day_is_current=lambda: not _crossed_midnight(run))
-        c_rows = mr.execute(select(NewsItem).where(NewsItem.run_id == collect.id)).scalars().all()
-        tracker.stage_completed("collect",
-                                summary=f"补采完成，{len(c_rows)} 条",
-                                data={"saved": len(c_rows), "collect_run_id": collect.id,
-                                      "by_category": news_pipeline.saved_category_counts(mr, collect.id)})
     else:
-        c_rows_n = mr.execute(select(func.count()).select_from(NewsItem).where(
-            NewsItem.run_id == collect.id)).scalar() or 0
-        tracker.stage_completed("collect",
-                                summary=f"复用本期采集（{c_rows_n} 条）",
-                                status="skipped", reason="使用已完成的采集结果",
-                                data={"saved": c_rows_n, "collect_run_id": collect.id,
-                                      "by_category": news_pipeline.saved_category_counts(mr, collect.id)})
+        collect = _latest_collect(mr, run.run_date)
+        fully_reusable = (
+            collect is not None and collect.status in ("success", "degraded")
+            and not news_pipeline.collection_needs_refresh(mr, collect.id)
+            and (deps_override is not None or news_pipeline.collection_is_current(mr, collect.id)))
+        if fully_reusable:
+            c_rows_n = mr.execute(select(func.count()).select_from(NewsItem).where(
+                NewsItem.run_id == collect.id)).scalar() or 0
+            tracker.stage_completed("collect",
+                                    summary=f"复用本期采集（{c_rows_n} 条）",
+                                    status="skipped", reason="使用已完成的采集结果",
+                                    data={"saved": c_rows_n, "collect_run_id": collect.id,
+                                          "by_category": news_pipeline.saved_category_counts(mr, collect.id)})
+        else:
+            reuse_runs = news_pipeline.reusable_category_runs(mr, run.run_date)
+            missing = [c for c in news_pipeline.SOURCE_ADAPTERS if c not in reuse_runs]
+            if reuse_runs:
+                log_run(mr, run_id, "generate",
+                        "补齐缺失资讯：复用 "
+                        + "、".join(news_pipeline.SOURCE_LABELS[c] for c in sorted(reuse_runs))
+                        + "；补查 "
+                        + ("、".join(news_pipeline.SOURCE_LABELS[c] for c in missing) or "无"),
+                        level="warning")
+            else:
+                log_run(mr, run_id, "generate", "本期采集不存在、资讯缺失或策略已更新，执行采集", level="warning")
+            collect = _start_collection(mr, run.run_date, cancel_token,
+                                        report_day_is_current=lambda: not _crossed_midnight(run),
+                                        reuse_categories=reuse_runs)
+            saved = sum(news_pipeline.saved_category_counts(mr, collect.id).values())
+            collect_detail = news_pipeline.collection_summary(mr, collect.id)
+            tracker.stage_completed("collect",
+                                    summary=_collection_stage_summary(collect_detail, saved),
+                                    data={"saved": saved, "collect_run_id": collect.id,
+                                          "by_category": news_pipeline.saved_category_counts(mr, collect.id),
+                                          "reused_sources": collect_detail.get("reused_sources", []),
+                                          "queried_sources": collect_detail.get("queried_sources", [])})
 
     collect_detail = news_pipeline.collection_summary(mr, collect.id)
     if collect_detail:
@@ -233,7 +264,12 @@ def run_generate(mr: Session, run_id: int, settings: MRSettings,
             "coverage_notes", "collection_strategy") if key in collect_detail})
     news_errors = news_pipeline.category_errors(collect_detail, news_pipeline.saved_category_counts(mr, collect.id))
     if news_errors:
-        tracker.stage_completed("collect", status="warning", summary="部分资讯缺失，继续生成",
+        partial = collect_detail.get("reused_sources") or collect_detail.get("queried_sources")
+        summary = "部分资讯缺失，继续生成"
+        if partial:
+            saved = sum(news_pipeline.saved_category_counts(mr, collect.id).values())
+            summary = f"{_collection_stage_summary(collect_detail, saved)}；部分资讯缺失"
+        tracker.stage_completed("collect", status="warning", summary=summary,
             reason="；".join(news_errors.values()), data={"category_errors": news_errors,
             "source_failures": collect_detail.get("source_failures", {})})
 
