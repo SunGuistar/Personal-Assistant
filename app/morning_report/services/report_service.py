@@ -403,8 +403,13 @@ def run_generate(mr: Session, run_id: int, settings: MRSettings,
         log_run(mr, run_id, "generate", message, level="error")
         raise
 
-    log_run(mr, run_id, "publish", "晨报已发布", detail=final.get("publish"))
-    return {"status": final["status"], "publish": final["publish"]}
+    if final.get("publish"):
+        log_run(mr, run_id, "publish", "晨报已发布", detail=final["publish"])
+    else:
+        log_run(mr, run_id, "publish", final.get("unpublished_reason") or "未发布：暂无可发布内容",
+                level="warning")
+    return {"status": final["status"], "publish": final.get("publish") or {},
+            "unpublished_reason": final.get("unpublished_reason")}
 
 
 def _load_personal(hub_session_factory, window_start: str, window_end: str) -> dict:

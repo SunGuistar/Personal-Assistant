@@ -4,9 +4,9 @@ import pytest
 from sqlalchemy import select
 
 from app.morning_report.api import report
-from app.morning_report.adapters import aihot, chinanews
-from app.morning_report.models import ReportVersion, RunRecord
-from app.morning_report.services import report_service
+from app.morning_report.adapters import aihot, chinanews, NewsCandidate
+from app.morning_report.models import NewsItem, ReportVersion, RunLog, RunRecord
+from app.morning_report.services import news_pipeline, report_service
 from tests.test_morning_stage4_graph import _deps
 
 
@@ -61,7 +61,10 @@ def test_generation_started_after_midnight_keeps_the_original_report_day(fclient
     monkeypatch.setattr(runner, "submit", submit)
     monkeypatch.setattr(runner, "token_for", lambda run_id: None)
     monkeypatch.setattr(aihot, "fetch_daily", lambda day: [])
-    monkeypatch.setattr(chinanews, "fetch_hot_ranked", lambda *args, **kwargs: [])
+    monkeypatch.setattr(chinanews, "fetch_hot_ranked",
+                        lambda category, *args, **kwargs: [NewsCandidate(
+                            category, f"{category} 要闻", "摘要", "中新网",
+                            f"https://example.com/{category}", None, "chinanews", {"rank": 1})])
     real_generate = report_service.run_generate
 
     def generate_with_fake_agents(session, run_id, settings, **kwargs):
@@ -70,6 +73,17 @@ def test_generation_started_after_midnight_keeps_the_original_report_day(fclient
     monkeypatch.setattr(report_service, "run_generate", generate_with_fake_agents)
     response = fclient.post("/api/morning/regenerate", json={"report_date": "2026-11-24"})
     assert response.status_code == 202
+    # 原报告日已有可复用资讯：跨午夜执行时沿用材料，仍能发布并保留原报告日。
+    with fclient.app.state.mr_session_factory() as session:
+        collect = news_pipeline.create_collect_run(session, "2026-11-24")
+        collect.status = "success"
+        session.add(NewsItem(run_id=collect.id, category="domestic", title="原报告日要闻",
+                             summary="摘要", source_name="中新网",
+                             source_url="https://example.com/d", content_hash="d",
+                             dedupe_status="unique", raw_ref={"rank": 1}))
+        session.add(RunLog(run_id=collect.id, stage="collect", message="采集完成",
+                           detail={"collection_strategy": news_pipeline.COLLECTION_STRATEGY}))
+        session.commit()
     next_day = accepted_at + timedelta(minutes=2)
     monkeypatch.setattr(report, "_beijing_now", lambda: next_day)
     monkeypatch.setattr(report_service, "_now", lambda: next_day.isoformat())

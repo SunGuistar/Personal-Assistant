@@ -264,12 +264,18 @@ def snapshot(mr: Session, run_id: int, stall_seconds: int = 150) -> dict:
     version_id = None
     if run.status in ("success", "degraded") and run.kind == "generate":
         version_id = published_version_id(mr, run_id)
+    unpublished_reason = None
+    if version_id is None and run.kind == "generate" and run.status in ("success", "degraded"):
+        publish_row = by_stage.get("publish")
+        if publish_row is not None and (publish_row.status == "skipped"
+                                        or (publish_row.data or {}).get("published") is False):
+            unpublished_reason = (publish_row.reason or "").strip() or "未发布：暂无可发布内容"
     return {
         "run": {
             "id": run.id, "run_date": run.run_date, "kind": run.kind, "status": run.status,
             "evaluation_tier": run.evaluation_tier or "light",
             "error": run.error, "started_at": run.started_at, "finished_at": run.finished_at,
-            "version_id": version_id,
+            "version_id": version_id, "unpublished_reason": unpublished_reason,
         },
         "active": run.status in ACTIVE_RUN_STATUS,
         "stages": stages,

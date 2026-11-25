@@ -190,6 +190,7 @@ export interface ProgressSnapshot {
     started_at: string | null;
     finished_at: string | null;
     version_id?: number | null;
+    unpublished_reason?: string | null;
   } | null;
   stages: StageInfo[];
   recent: RecentEvent[];

@@ -429,6 +429,11 @@ function ProgressPanel({ snap, onSnapshot }: {
               阶段 {snap.done_count}/{snap.total_count}
             </span>
           </div>
+          {!snap.active && !run.version_id && run.unpublished_reason && (
+            <p className="rounded bg-amber-50 px-2 py-1 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300">
+              {run.unpublished_reason}
+            </p>
+          )}
           {currentStage && (
             <p className="truncate">
               当前：<span className="font-medium text-sky-700">{currentStage.title}</span>

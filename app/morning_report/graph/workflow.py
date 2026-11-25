@@ -85,6 +85,7 @@ class MRState(TypedDict, total=False):
     evaluation_result: dict     # {status: ok/failed/skipped, tier, evaluations, results}
     draft: str                  # 主编正文 Markdown
     publish: dict               # {version_id, version_no, is_primary}
+    unpublished_reason: str     # 无可发布内容时的原因
     degraded: list[str]
     status: str                 # running/success/failed/blocked
     error: str
@@ -697,6 +698,38 @@ def node_editor(state: MRState, deps: WorkflowDeps) -> dict:
     return {"draft": draft}
 
 
+def _readable_news_count(state: MRState) -> int:
+    """可读资讯条数：有非空标题的已选国内/国际条目与当期 AI 日报条目。"""
+
+    pool = {item["id"]: item for item in (state.get("news") or [])}
+    count = 0
+    for category in ("domestic", "international"):
+        for item in (state.get("news_selection") or {}).get(category) or []:
+            if not isinstance(item, dict):
+                continue
+            title = item.get("title") or (pool.get(item.get("id")) or {}).get("title") or ""
+            if str(title).strip():
+                count += 1
+    count += sum(1 for item in state.get("ai_daily") or []
+                 if str((item or {}).get("title") or "").strip())
+    return count
+
+
+def _unpublished_reason(state: MRState) -> str:
+    """未发布原因：优先给出资讯缺口与建议失败，非敏感摘要。"""
+
+    parts = []
+    errors = state.get("news_errors") or {}
+    if errors:
+        parts.append("资讯缺口：" + "；".join(str(value) for value in errors.values()))
+    advice = state.get("advice_result") or {}
+    if advice.get("status") == "failed":
+        parts.append("建议分析失败")
+    elif not advice.get("advices"):
+        parts.append("没有可发布的建议")
+    return "未发布：" + ("；".join(parts) or "暂无可发布内容")
+
+
 def node_publish(state: MRState, deps: WorkflowDeps) -> dict:
     check_cancel(deps.cancel_token)
     deps.progress and deps.progress.stage_started("publish")
@@ -723,6 +756,19 @@ def node_publish(state: MRState, deps: WorkflowDeps) -> dict:
         ).values(status=status, finished_at=finished_at, snapshot_id=state["snapshot_id"]))
         if not claimed.rowcount and (deps.progress is not None or mr.get(RunRecord, state["run_id"]) is not None):
             raise GenerationCancelled()
+        advice = state.get("advice_result") or {}
+        if _readable_news_count(state) == 0 and not (advice.get("advices") or []):
+            reason = _unpublished_reason(state)
+            stage = mr.scalar(sqla_select(RunStage).where(
+                RunStage.run_id == state["run_id"], RunStage.stage == "publish"))
+            if stage is not None:
+                stage.status = "skipped"
+                stage.summary = "未发布：暂无可发布内容"
+                stage.reason = reason
+                stage.finished_at = stage.last_event_at = finished_at
+                stage.data = {**(stage.data or {}), "published": False, "reason": reason}
+            mr.commit()
+            return {"publish": {}, "status": status, "unpublished_reason": reason}
         existing = mr.execute(
             sqla_select(sqla_func.max(ReportVersion.version_no))
             .where(ReportVersion.report_date == state["report_date"])

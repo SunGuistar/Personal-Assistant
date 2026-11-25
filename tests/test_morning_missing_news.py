@@ -46,16 +46,23 @@ def test_missing_news_publishes_personal_report_with_specific_errors(fclient, mo
             personal_ctx_override={"daily_done": [{"source_id": "daily_tasks:1", "title": "完成事项"}], "source_meta": {"status": "ok"}})
     assert result["status"] == "degraded"
     with sf() as mr:
-        report = mr.execute(select(ReportVersion).where(ReportVersion.run_id == rid)).scalar_one()
+        reports = mr.execute(select(ReportVersion).where(ReportVersion.run_id == rid)).scalars().all()
+        stages = {row.stage: row for row in mr.execute(select(RunStage).where(RunStage.run_id == rid)).scalars()}
+        assert stages["collect"].status == "warning" and stages["info_analysis"].status == "warning"
+        snap = progress.snapshot(mr, rid)
+        assert snap["done_count"] == snap["total_count"] == 9
+        if all_missing:
+            # 既无可读资讯也无候选建议：不创建版本，进度说明未发布及来源缺口。
+            assert reports == [] and stages["publish"].status == "skipped"
+            reason = snap["run"]["unpublished_reason"]
+            assert reason.startswith("未发布：资讯缺口：")
+            assert "中新网国内获取失败：HTTP 503" in reason
+            assert "中新网国际获取失败：HTTP 503" in reason
+            assert "AIHOT" in reason
+            return
+        report = reports[0]
         ai = report.content_md.split("### AI", 1)[1].split("## 三、", 1)[0]
         assert reason in ai and "AIHOT：" in ai
         assert "## 三、今日建议" in report.content_md and "## 四、信息说明" in report.content_md
         assert "我的昨日" not in report.content_md
-        if all_missing:
-            assert "中新网国内获取失败：HTTP 503" in report.content_md
-            assert "中新网国际获取失败：HTTP 503" in report.content_md
-        stages = {row.stage: row for row in mr.execute(select(RunStage).where(RunStage.run_id == rid)).scalars()}
-        assert stages["collect"].status == "warning" and stages["info_analysis"].status == "warning"
         assert stages["publish"].status == "success"
-        snap = progress.snapshot(mr, rid)
-        assert snap["done_count"] == snap["total_count"] == 9

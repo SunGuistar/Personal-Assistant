@@ -244,12 +244,14 @@ const STAGES = [
     last_event_at: null, data: null },
 ];
 
-function makeProgressFetchMock(overrides: { active?: boolean; status?: string; tier?: string } = {}) {
+function makeProgressFetchMock(overrides: { active?: boolean; status?: string; tier?: string;
+  unpublished?: string; versionId?: number | null } = {}) {
   const base = makeFetchMock();
   const snap = {
     run: { id: 9, run_date: "2026-11-11", kind: "generate",
            status: overrides.status ?? "running", evaluation_tier: overrides.tier ?? "light",
-           error: null,
+           error: null, version_id: overrides.versionId ?? null,
+           unpublished_reason: overrides.unpublished ?? null,
            started_at: "2026-11-11T12:00:00+08:00", finished_at: null },
     stages: STAGES,
     recent: [{ id: 1, at: "2026-11-11T12:00:20+08:00", stage: "collect", level: "info",
@@ -267,6 +269,14 @@ function makeProgressFetchMock(overrides: { active?: boolean; status?: string; t
   });
   return fn;
 }
+
+it("未发布运行显示未发布原因", async () => {
+    vi.stubGlobal("fetch", makeProgressFetchMock({
+      status: "success", active: false, unpublished: "未发布：资讯缺口：AIHOT 不可用；没有可发布的建议",
+    }));
+    renderPage();
+    expect(await screen.findByText(/未发布：资讯缺口：AIHOT 不可用/)).toBeInTheDocument();
+  });
 
 describe("生成进度面板", () => {
   it("SSE 相同 seq 的终态快照也生效，并关闭连接", async () => {
