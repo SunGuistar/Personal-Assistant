@@ -319,9 +319,11 @@ def run_generate(mr: Session, run_id: int, settings: MRSettings,
     elif deps_override is not None:
         personal_ctx = _load_personal(hub_session_factory, window_start, window_end)
     else:
-        from .hub_readonly import load_readonly_context
+        from .hub_readonly import load_readonly_context_incremental
         try:
-            personal_ctx = load_readonly_context(settings.personal_db_path, window_start, window_end)
+            personal_ctx = load_readonly_context_incremental(
+                settings.personal_db_path, window_start, window_end,
+                cache_mr=mr, report_date=run.run_date, run_id=run_id)
         except (OSError, ValueError, sqlite3.Error) as exc:
             personal_ctx = _load_personal(None, window_start, window_end)
             personal_ctx["source_meta"] = {"status": "failed", "readonly": True, "counts": {},
@@ -339,7 +341,9 @@ def run_generate(mr: Session, run_id: int, settings: MRSettings,
     log_run(mr, run_id, "personal_context", "个人数据读取完成" if meta.get("status") != "failed" else "个人数据读取失败",
         detail={"source_id": meta.get("source_id"), "counts": meta.get("counts", {}),
                 "queried_at": meta.get("queried_at"), "status": meta.get("status", "injected"),
-                "missing_tables": meta.get("missing_tables", []), "query_error": meta.get("query_error")})
+                "missing_tables": meta.get("missing_tables", []), "query_error": meta.get("query_error"),
+                "reused_categories": (meta.get("reuse") or {}).get("reused", []),
+                "reread_categories": (meta.get("reuse") or {}).get("reread", [])})
     _snapshot_personal(mr, run_id, snapshot_id, personal_ctx)
     if deps_override is not None:
         deps = deps_override

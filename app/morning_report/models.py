@@ -12,7 +12,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import Boolean, Column, Float, Integer, JSON, String, Text
+from sqlalchemy import Boolean, Column, Float, Integer, JSON, String, Text, UniqueConstraint
 
 from .db import MRBase
 
@@ -208,6 +208,23 @@ class PersonalEventSnapshot(MRBase):
     event_time = Column(String(32))  # 证据时间（有则填）
     summary = Column(Text, nullable=False)
     payload = Column(JSON)
+    created_at = Column(String(32), default=_ts)
+
+
+class PersonalContextCache(MRBase):
+    """同日生成的个人记录冻结缓存；按类别保存信号与记录副本（迁移 v7）。"""
+
+    __tablename__ = "personal_context_cache"
+    __table_args__ = (UniqueConstraint("report_date", "category",
+                                       name="uq_personal_context_cache_day_category"),)
+
+    id = Column(Integer, primary_key=True)
+    report_date = Column(String(10), nullable=False, index=True)
+    category = Column(String(32), nullable=False)
+    signal = Column(String(128), nullable=False)
+    records = Column(JSON, nullable=False)
+    run_id = Column(Integer)
+    frozen_at = Column(String(32))
     created_at = Column(String(32), default=_ts)
 
 

@@ -93,6 +93,12 @@ def _v6_run_client_request_id(engine) -> None:
         ))
 
 
+def _v7_personal_context_cache(engine) -> None:
+    from .models import PersonalContextCache
+
+    PersonalContextCache.__table__.create(engine, checkfirst=True)
+
+
 MIGRATIONS: list[tuple[int, str, object]] = [
     (1, "init_core_tables", _v1_init),
     (2, "run_stages", _v2_run_stages),
@@ -100,6 +106,7 @@ MIGRATIONS: list[tuple[int, str, object]] = [
     (4, "news_importance", _v4_news_importance),
     (5, "news_favorite_settings", _v5_news_favorite_settings),
     (6, "run_client_request_id", _v6_run_client_request_id),
+    (7, "personal_context_cache", _v7_personal_context_cache),
 ]
 
 

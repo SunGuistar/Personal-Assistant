@@ -210,11 +210,16 @@ def node_personal_analysis(state: MRState, deps: WorkflowDeps) -> dict:
     deps.progress and deps.progress.stage_started("personal_analysis")
     p = state["personal"]
     counts = {key: len(value) for key, value in p.items() if isinstance(value, list)}
+    reuse = (p.get("source_meta") or {}).get("reuse") or {}
+    reused, reread = reuse.get("reused") or [], reuse.get("reread") or []
     summary = (f"系统取得窗口内完成任务 {counts.get('daily_done', 0)} 条、昨日未完成 {counts.get('yesterday_pending', 0)} 条、"
                f"今日待办 {counts.get('today_pending', 0)} 条。未记录不能推断为未发生或没有进展。")
+    if reused or reread:
+        summary += f" 本次复用 {len(reused)} 类个人记录，重读 {len(reread)} 类。"
     deps.progress and deps.progress.stage_completed("personal_analysis", summary="个人上下文准备完成",
         data={"counts": counts, "source_id": p.get("source_meta", {}).get("source_id"),
-              "source_status": p.get("source_meta", {}).get("status", "injected")})
+              "source_status": p.get("source_meta", {}).get("status", "injected"),
+              "reused_categories": reused, "reread_categories": reread})
     return {"personal_summary": summary}
 
 

@@ -122,28 +122,41 @@ def _stamp(value):
         return None
 
 
-def load_readonly_context(path, window_start, window_end):
-    """读取已明确配置的数据源；不存在或异常时上抛，不猜测其他库。"""
-    path = Path(path).resolve(strict=True)
-    start, end = _stamp(window_start), _stamp(window_end)
-    tables = ("daily_tasks", "long_term_plans", "important_infos", "memos", "books", "book_notes")
-    records, missing = {}, []
-    with readonly_connection(path) as db:
-        available = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        for table in tables:
-            if table not in available:
-                missing.append(table)
-                records[table] = []
-                continue
-            rows = [dict(row) for row in db.execute("SELECT * FROM " + table)]
-            for row in rows:
-                row["source_id"] = f"{table}:{row['id']}"
-                row["recorded_at"] = row.get("completed_at") or row.get("updated_at") or row.get("created_at") or row.get("uploaded_at")
-                # 附件只提供数据库已有元数据，不读取磁盘正文、不泄露附件路径。
-                row.pop("path", None)
-            records[table] = rows
-    if "daily_tasks" in missing or "long_term_plans" in missing:
-        raise ValueError("configured personal database lacks required tables")
+CONTEXT_TABLES = ("daily_tasks", "long_term_plans", "important_infos", "memos", "books", "book_notes")
+
+
+def _normalize_row(table: str, row) -> dict:
+    item = dict(row)
+    item["source_id"] = f"{table}:{item['id']}"
+    item["recorded_at"] = (item.get("completed_at") or item.get("updated_at")
+                           or item.get("created_at") or item.get("uploaded_at"))
+    # 附件只提供数据库已有元数据，不读取磁盘正文、不泄露附件路径。
+    item.pop("path", None)
+    return item
+
+
+def _read_table(db, table: str) -> list[dict]:
+    return [_normalize_row(table, row) for row in db.execute("SELECT * FROM " + table)]
+
+
+def _table_signal(db, table: str) -> str | None:
+    """只有能确认变化时才给出信号；缺 updated_at 的表一律视为无法确认。"""
+
+    columns = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+    if "updated_at" not in columns:
+        return None
+    count, stamp = db.execute(
+        f"SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM {table}").fetchone()
+    return f"{count}:{stamp}"
+
+
+def _source_id(path: Path) -> str:
+    return hashlib.sha256(str(path).casefold().encode()).hexdigest()[:16]
+
+
+def _build_context(records: dict, missing: list[str], window_start: str, window_end: str,
+                   start, end, source_id: str, *, reused: list[str] | None = None,
+                   reread: list[str] | None = None) -> dict:
     tasks = records["daily_tasks"]
     today, yesterday = end.date().isoformat(), start.date().isoformat()
     done = [r for r in tasks if r.get("done") and _stamp(r.get("completed_at")) is not None
@@ -151,11 +164,11 @@ def load_readonly_context(path, window_start, window_end):
     pending = [r for r in tasks if not r.get("done") and r.get("task_date", "") <= today]
     plans = records["long_term_plans"]
     counts = {table: len(rows) for table, rows in records.items()}
-    meta = {"source_id": hashlib.sha256(str(path).casefold().encode()).hexdigest()[:16],
-            "database_path": str(path), "readonly": True,
+    meta = {"source_id": source_id, "readonly": True,
             "queried_at": datetime.now(CST).isoformat(), "counts": counts,
             "missing_tables": missing, "query_error": None,
-            "status": "empty" if not any(counts.values()) else "ok"}
+            "status": "empty" if not any(counts.values()) else "ok",
+            "reuse": {"reused": reused or [], "reread": reread or []}}
     return {"window_start": window_start, "window_end": window_end,
         "daily_done": done, "daily_pending": pending,
         "yesterday_pending": [r for r in pending if r.get("task_date") == yesterday],
@@ -168,3 +181,67 @@ def load_readonly_context(path, window_start, window_end):
         "history_tasks": sorted([r for r in tasks if r.get("task_date", "") <= today],
                                 key=lambda r: (r.get("task_date", ""), r["id"]), reverse=True)[:200],
         "source_meta": meta}
+
+
+def load_readonly_context(path, window_start, window_end):
+    """读取已明确配置的数据源；不存在或异常时上抛，不猜测其他库。"""
+
+    path = Path(path).resolve(strict=True)
+    start, end = _stamp(window_start), _stamp(window_end)
+    records, missing = {}, []
+    with readonly_connection(path) as db:
+        available = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for table in CONTEXT_TABLES:
+            if table not in available:
+                missing.append(table)
+                records[table] = []
+                continue
+            records[table] = _read_table(db, table)
+    if "daily_tasks" in missing or "long_term_plans" in missing:
+        raise ValueError("configured personal database lacks required tables")
+    return _build_context(records, missing, window_start, window_end, start, end, _source_id(path))
+
+
+def load_readonly_context_incremental(path, window_start, window_end, *, cache_mr, report_date, run_id):
+    """同报告日按类别复用冻结记录；信号变化或无法确认的类别重新读取。"""
+
+    from ..models import PersonalContextCache
+
+    path = Path(path).resolve(strict=True)
+    start, end = _stamp(window_start), _stamp(window_end)
+    records, missing, reused, reread = {}, [], [], []
+    now = datetime.now(CST).isoformat()
+    with readonly_connection(path) as db:
+        available = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for table in CONTEXT_TABLES:
+            if table not in available:
+                missing.append(table)
+                records[table] = []
+                continue
+            signal = _table_signal(db, table)
+            cached = None
+            if signal is not None:
+                cached = cache_mr.scalar(select(PersonalContextCache).where(
+                    PersonalContextCache.report_date == report_date,
+                    PersonalContextCache.category == table))
+            if cached is not None and cached.signal == signal:
+                records[table] = list(cached.records or [])
+                reused.append(table)
+                continue
+            records[table] = _read_table(db, table)
+            reread.append(table)
+            if signal is not None:
+                if cached is None:
+                    cache_mr.add(PersonalContextCache(
+                        report_date=report_date, category=table, signal=signal,
+                        records=records[table], run_id=run_id, frozen_at=now))
+                else:
+                    cached.signal = signal
+                    cached.records = records[table]
+                    cached.run_id = run_id
+                    cached.frozen_at = now
+    cache_mr.commit()
+    if "daily_tasks" in missing or "long_term_plans" in missing:
+        raise ValueError("configured personal database lacks required tables")
+    return _build_context(records, missing, window_start, window_end, start, end, _source_id(path),
+                          reused=reused, reread=reread)
