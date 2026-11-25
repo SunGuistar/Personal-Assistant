@@ -20,8 +20,8 @@
 
 - 生成由用户手动提交，生成及补采走 `MorningRunner` 及晨报运行记录。受理时按北京时间固定报告日和个人回顾窗口 `[前一天 00:00, 当天 00:00)`。方案见[手动生成设计](docs/design-docs/manual-generation.md)。
 - 晨报默认写入 `data/morning_report.db`，Schema 由 `db.py` 的迁移器和 `schema_migrations` 管理。开发、验证和迁移使用隔离数据库，晨报运行数据不入 Git。生成路径经 `PH_MR_PERSONAL_DB_PATH` 指定个人库，以 SQLite `mode=ro` 和 `query_only` 打开。禁止写入现有 `hub.db`、微信两库及 Chroma。
-- 当前生成由 LangGraph 编排，LangChain `create_agent` 运行目标分析、行动建议与建议评估三个 Subagent。工具只使用本轮个人上下文。正文由程序组装，新报告的个人部分只展示今日建议。修改现行行为须依据确认后的规格与设计。
-- 三个 Subagent 使用 DashScope 的 OpenAI 兼容端点，模型通过 `PH_MR_DASHSCOPE_MODEL` 显式配置，可按各模型免费额度调整。所选模型须支持原生 JSON mode、原生工具调用和当前的 Thinking 配置（各节点均显式关闭）。供应商不支持 JSON mode 时走 `JsonModeUnsupportedError` 和显式降级。禁止未经授权静默换模型或降级。启用备用 DeepSeek 模型须获用户明确授权并通过允许时段检查。
+- 当前生成由 LangGraph 编排，LangChain `create_agent` 运行目标分析、行动建议、建议评估与按需的候选修正 Subagent。工具只使用本轮个人上下文。正文由程序组装，新报告的个人部分只展示今日建议。修改现行行为须依据确认后的规格与设计。
+- 各 Subagent 使用 DashScope 的 OpenAI 兼容端点，模型通过 `PH_MR_DASHSCOPE_MODEL` 显式配置，可按各模型免费额度调整。所选模型须支持原生 JSON mode、原生工具调用和当前的 Thinking 配置（各节点均显式关闭）。供应商不支持 JSON mode 时走 `JsonModeUnsupportedError` 和显式降级。禁止未经授权静默换模型或降级。启用备用 DeepSeek 模型须获用户明确授权并通过允许时段检查。评估档位在受理时锁定，基础次数为轻 1、中 5、重 10；事实错误追加评估最多 3 次，全部评估上限 15 次。
 - 保留的 Qdrant/RAG 实现未接入当前生成链路。使用 Qdrant 时固定走 `http://127.0.0.1:6333`，禁止使用 `localhost`。晨报专用集合为 `morning_tech_news`、`morning_reports`，测试不得写入这两个集合。[Qdrant ADR](../../Docs/ADR/0001-Qdrant客户端禁用localhost.md)
 
 ## 缓存友好的上下文组装（Cache-aware Context Assembly）

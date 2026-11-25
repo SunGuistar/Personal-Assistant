@@ -64,7 +64,8 @@ def find_run_by_client_request_id(mr: Session, client_request_id: str | None) ->
 
 
 def create_manual_run(mr: Session, requested_date: str | None, accepted_at: datetime,
-                      client_request_id: str | None = None) -> tuple[RunRecord, bool]:
+                      client_request_id: str | None = None,
+                      evaluation_tier: str = "light") -> tuple[RunRecord, bool]:
     """登记一次手动生成提交；同一 client_request_id 返回原任务（created=False）。
 
     重放先于日期校验：23:59 受理的提交在次日重试仍能找回原任务。
@@ -83,7 +84,7 @@ def create_manual_run(mr: Session, requested_date: str | None, accepted_at: date
     run = RunRecord(
         run_date=report_date, kind="generate", status="pending", created_at=accepted_at.isoformat(),
         window_start=(midnight - timedelta(days=1)).isoformat(), window_end=midnight.isoformat(),
-        client_request_id=client_request_id,
+        client_request_id=client_request_id, evaluation_tier=evaluation_tier,
     )
     mr.add(run)
     try:
@@ -98,10 +99,12 @@ def create_manual_run(mr: Session, requested_date: str | None, accepted_at: date
     return run, True
 
 
-def submit_manual_run(mr, requested_date, accepted_at, client_request_id, runner, execute):
+def submit_manual_run(mr, requested_date, accepted_at, client_request_id, runner, execute,
+                      evaluation_tier: str = "light"):
     # 单进程宿主内，重放须等 Runner 决定受理，避免读到随后删除的占位记录。
     with _manual_submission_lock:
-        run, created = create_manual_run(mr, requested_date, accepted_at, client_request_id)
+        run, created = create_manual_run(mr, requested_date, accepted_at, client_request_id,
+                                         evaluation_tier)
         if not created:
             return run, False
         if not runner.submit("generate", run.id, execute):
@@ -366,6 +369,7 @@ def run_generate(mr: Session, run_id: int, settings: MRSettings,
     initial = {
         "run_id": run_id, "snapshot_id": snapshot_id, "report_date": run.run_date, "generation_mode": mode,
         "window_start": window_start, "window_end": window_end,
+        "evaluation_tier": run.evaluation_tier or "light",
         "news": news, "clues": clues, "ai_daily": ai_daily,
         "coverage_notes": coverage_notes, "news_errors": news_errors,
         "personal": personal_ctx,

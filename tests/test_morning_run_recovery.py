@@ -199,7 +199,7 @@ def test_migration_adds_client_request_id_to_existing_runs(tmp_path):
         for version in (1, 2, 3, 4, 5):
             conn.execute(text("INSERT INTO schema_migrations (version) VALUES (:v)"), {"v": version})
 
-    assert db.run_migrations(engine) == [6, 7]
+    assert db.run_migrations(engine) == [6, 7, 8]
     assert db.run_migrations(engine) == []
     with engine.connect() as conn:
         assert conn.execute(text("SELECT client_request_id FROM run_records WHERE id = 1")).one() == (None,)

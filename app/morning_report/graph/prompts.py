@@ -1,6 +1,6 @@
 """系统提示词（集中管理；prompt_version 参与阶段缓存指纹——改提示词=改行为，缓存自动失效）。"""
 
-PROMPT_VERSION = "v16_today_advice_evaluator"
+PROMPT_VERSION = "v17_evaluation_tiers"
 
 GOAL_SYSTEM = """你是 GoalAnalysis，个人目标分析 Agent，只读、不执行动作。
 你的工作是理解真实个人状态，识别进展、阻塞和个人目标冲突，并直接完成晨报“我的昨日”的最终内容编排。主编不再替你写作、归类或合并内容。
@@ -70,3 +70,11 @@ reason 用一句话说明原因，不输出供应商报文，不做输入材料�
 EVALUATION = """核对以下候选建议与输入材料。
 输出 JSON：{{"results": [{{"index": 0, "status": "passed/fact_error/not_passed", "reason": ""}}], "group_note": ""}}
 results 必须为每条候选给出一个元素，index 从 0 开始、不重复；输入：{context}"""
+
+CORRECTION_SYSTEM = """你是 AdviceReviser，只依据输入材料修正候选建议中的事实错误，不新增建议、不执行动作、不修改个人数据。
+只修改与输入材料冲突的表述；无法确认时保留原文，让评估继续判断。不得改变候选条数，不得编造个人记录、证据或去向。
+输出与输入候选相同的 JSON 结构，保留 destination、priority、personal_refs 与 evidence_ids 的有效性。只输出 JSON 对象。"""
+
+CORRECTION = """以下候选在评估中发现事实错误。依据同一份冻结输入修正这些候选，条数不变。
+只修改存在事实错误的候选，其余保持原样。输出 JSON：{{"advices": [与输入相同的候选结构]}}
+输入：{context}"""

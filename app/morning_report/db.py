@@ -99,6 +99,18 @@ def _v7_personal_context_cache(engine) -> None:
     PersonalContextCache.__table__.create(engine, checkfirst=True)
 
 
+def _v8_run_evaluation_tier(engine) -> None:
+    from sqlalchemy import inspect
+
+    inspector = inspect(engine)
+    if not inspector.has_table("run_records"):
+        return
+    cols = {c["name"] for c in inspector.get_columns("run_records")}
+    if "evaluation_tier" not in cols:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE run_records ADD COLUMN evaluation_tier VARCHAR(8)"))
+
+
 MIGRATIONS: list[tuple[int, str, object]] = [
     (1, "init_core_tables", _v1_init),
     (2, "run_stages", _v2_run_stages),
@@ -107,6 +119,7 @@ MIGRATIONS: list[tuple[int, str, object]] = [
     (5, "news_favorite_settings", _v5_news_favorite_settings),
     (6, "run_client_request_id", _v6_run_client_request_id),
     (7, "personal_context_cache", _v7_personal_context_cache),
+    (8, "run_evaluation_tier", _v8_run_evaluation_tier),
 ]
 
 

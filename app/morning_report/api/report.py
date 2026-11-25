@@ -80,13 +80,14 @@ class RegenerateIn(BaseModel):
     report_date: str | None = None
     mode: str = "reuse"  # 兼容旧客户端，统一重新生成，不再区分 full
     client_request_id: str | None = Field(default=None, min_length=1, max_length=128)
+    evaluation_tier: Literal["light", "medium", "heavy"] = "light"
 
 
 def _accepted(run: RunRecord, mr: Session, *, reused: bool) -> dict:
     return {
         "run_id": run.id, "mode": "reuse", "status": run.status,
         "report_date": run.run_date, "version_id": published_version_id(mr, run.id),
-        "reused": reused,
+        "evaluation_tier": run.evaluation_tier or "light", "reused": reused,
     }
 
 
@@ -107,7 +108,8 @@ def regenerate(body: RegenerateIn, request: Request, mr: Session = Depends(get_m
         )
 
     run, created = report_service.submit_manual_run(
-        mr, body.report_date, _beijing_now(), body.client_request_id, request.app.state.mr_runner, fn)
+        mr, body.report_date, _beijing_now(), body.client_request_id,
+        request.app.state.mr_runner, fn, body.evaluation_tier)
     return _accepted(run, mr, reused=not created)
 
 

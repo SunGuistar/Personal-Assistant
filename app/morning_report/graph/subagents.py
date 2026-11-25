@@ -56,6 +56,7 @@ class LangChainSubagentRunner(SubagentRunner):
             "goal_analysis": prompts.GOAL_SYSTEM,
             "advice": prompts.ADVICE_SYSTEM,
             "evaluation": prompts.EVALUATION_SYSTEM,
+            "correction": prompts.CORRECTION_SYSTEM,
         }.get(name, prompts.ADVICE_SYSTEM)
         return create_agent(model, tools=tools, system_prompt=system)
 

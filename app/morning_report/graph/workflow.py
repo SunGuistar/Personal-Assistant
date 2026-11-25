@@ -76,12 +76,13 @@ class MRState(TypedDict, total=False):
     ai_daily: list[dict]        # 当期 AIHOT 日报完整条目（去重后、按 display_order；不参与模型筛选）
     news_errors: dict[str, str]
     coverage_notes: list[str]
+    evaluation_tier: str        # light/medium/heavy（受理时锁定）
     personal: dict              # hub 只读上下文
     news_selection: dict        # 资讯分析输出（缓存）
     personal_summary: str       # 个人分析输出（缓存）
     goal_result: dict
     advice_result: dict         # {status: ok/failed/no_advice, advices, reason_kind}
-    evaluation_result: dict     # {status: ok/failed/skipped, results}
+    evaluation_result: dict     # {status: ok/failed/skipped, tier, evaluations, results}
     draft: str                  # 主编正文 Markdown
     publish: dict               # {version_id, version_no, is_primary}
     degraded: list[str]
@@ -312,6 +313,9 @@ ADVICE_PRIORITY_ORDER = {"今日优先": 0, "近期推进": 1, "长期关注": 2
 ADVICE_LIMIT = 3
 PERSONAL_PREFIXES = ("daily_tasks:", "long_term_plans:", "important_infos:", "memos:")
 EVALUATION_STATUSES = ("passed", "fact_error", "not_passed")
+TIER_BASE_COUNT = {"light": 1, "medium": 5, "heavy": 10}
+MAX_FACT_ERROR_EXTRA = 3
+MAX_TOTAL_EVALUATIONS = 15
 
 
 def _advice_evidence(records: dict, refs: list[str]) -> list[dict]:
@@ -344,6 +348,54 @@ def _advice_reason_kind(personal: dict, *, failed: bool, rejected: int) -> str |
     return "insufficient_evidence"
 
 
+def _validate_advices(raw_advices, records: dict) -> tuple[list[dict], int]:
+    """校验候选建议：去向、优先级、个人依据、证据与完成状态；最多保留三条。"""
+
+    if not isinstance(raw_advices, list):
+        return [], 1
+    personal_ids = {key for key in records if key.startswith(PERSONAL_PREFIXES)}
+    kept, rejected, seen = [], 0, set()
+    for order, item in enumerate(raw_advices):
+        if not isinstance(item, dict):
+            rejected += 1
+            continue
+        refs = item.get("personal_refs") or []
+        evidence_ids = item.get("evidence_ids") or []
+        valid = (
+            isinstance(item.get("content"), str) and item["content"].strip()
+            and isinstance(item.get("basis"), str) and item["basis"].strip()
+            and isinstance(item.get("next_step"), str) and item["next_step"].strip()
+            and item.get("destination") in ADVICE_DESTINATIONS
+            and item.get("priority") in ADVICE_PRIORITY_ORDER
+            and isinstance(refs, list) and refs
+            and all(ref in personal_ids for ref in refs)
+            and isinstance(evidence_ids, list) and evidence_ids
+            and all(ref in records for ref in evidence_ids)
+        )
+        if not valid:
+            rejected += 1
+            continue
+        key = (item["destination"], re.sub(r"\s+", "", item["next_step"]).casefold())
+        if key in seen:
+            rejected += 1
+            continue
+        if all(records[ref].get("done") or records[ref].get("status") == "completed" for ref in refs):
+            rejected += 1
+            continue
+        seen.add(key)
+        item["estimated_time"] = item.get("estimated_time") if item.get("time_basis") else None
+        item["expected_value"] = item.get("expected_value") if item.get("value_basis") else None
+        item["destination_label"] = ADVICE_DESTINATIONS[item["destination"]]
+        item["evidence"] = _advice_evidence(records, evidence_ids)
+        item["_order"] = order
+        kept.append(item)
+    kept.sort(key=lambda item: (ADVICE_PRIORITY_ORDER[item["priority"]], item["_order"]))
+    for item in kept:
+        item.pop("_order", None)
+    rejected += max(0, len(kept) - ADVICE_LIMIT)
+    return kept[:ADVICE_LIMIT], rejected
+
+
 def node_advice(state: MRState, deps: WorkflowDeps) -> dict:
     check_cancel(deps.cancel_token)
     deps.progress and deps.progress.stage_started("advice")
@@ -352,50 +404,10 @@ def node_advice(state: MRState, deps: WorkflowDeps) -> dict:
             context=json.dumps(_decision_context(state), ensure_ascii=False)), tools=_agent_tools(deps, "advice"))
         data = _json_of(content)
         records = _evidence(state, deps, "advice")
-        personal_ids = {key for key in records if key.startswith(PERSONAL_PREFIXES)}
         raw_advices = data.get("advices")
         if not isinstance(raw_advices, list):
             raise ValueError("invalid advice schema")
-        kept, rejected, seen = [], 0, set()
-        for order, item in enumerate(raw_advices):
-            if not isinstance(item, dict):
-                rejected += 1
-                continue
-            refs = item.get("personal_refs") or []
-            evidence_ids = item.get("evidence_ids") or []
-            valid = (
-                isinstance(item.get("content"), str) and item["content"].strip()
-                and isinstance(item.get("basis"), str) and item["basis"].strip()
-                and isinstance(item.get("next_step"), str) and item["next_step"].strip()
-                and item.get("destination") in ADVICE_DESTINATIONS
-                and item.get("priority") in ADVICE_PRIORITY_ORDER
-                and isinstance(refs, list) and refs
-                and all(ref in personal_ids for ref in refs)
-                and isinstance(evidence_ids, list) and evidence_ids
-                and all(ref in records for ref in evidence_ids)
-            )
-            if not valid:
-                rejected += 1
-                continue
-            key = (item["destination"], re.sub(r"\s+", "", item["next_step"]).casefold())
-            if key in seen:
-                rejected += 1
-                continue
-            if all(records[ref].get("done") or records[ref].get("status") == "completed" for ref in refs):
-                rejected += 1
-                continue
-            seen.add(key)
-            item["estimated_time"] = item.get("estimated_time") if item.get("time_basis") else None
-            item["expected_value"] = item.get("expected_value") if item.get("value_basis") else None
-            item["destination_label"] = ADVICE_DESTINATIONS[item["destination"]]
-            item["evidence"] = _advice_evidence(records, evidence_ids)
-            item["_order"] = order
-            kept.append(item)
-        kept.sort(key=lambda item: (ADVICE_PRIORITY_ORDER[item["priority"]], item["_order"]))
-        for item in kept:
-            item.pop("_order", None)
-        rejected += max(0, len(kept) - ADVICE_LIMIT)
-        kept = kept[:ADVICE_LIMIT]
+        kept, rejected = _validate_advices(raw_advices, records)
         result = {"status": "ok", "advices": kept, "note": str(data.get("note") or ""),
                   "rejected_count": rejected, "reason_kind": None}
         if not kept:
@@ -437,20 +449,9 @@ def _evaluation_verdicts(value: dict, count: int) -> list[dict]:
     return [seen.get(i, {"status": "not_passed", "reason": "评估未返回该项结论"}) for i in range(count)]
 
 
-def node_evaluate(state: MRState, deps: WorkflowDeps) -> dict:
-    """轻档单次整组评估：逐条给出通过/事实错误/未取得结论，不修改候选文本。"""
-
-    check_cancel(deps.cancel_token)
-    deps.progress and deps.progress.stage_started("evaluation")
-    advice = dict(state.get("advice_result") or {})
-    advices = list(advice.get("advices") or [])
-    if not advices:
-        deps.progress and deps.progress.stage_completed(
-            "evaluation", status="skipped", reason="本轮没有候选建议", summary="无候选建议，跳过评估")
-        return {"evaluation_result": {"status": "skipped", "results": []},
-                "advice_result": {**advice, "advices": []}}
+def _evaluation_payload(state: MRState, advices: list[dict]) -> dict:
     context = _decision_context(state)
-    payload = {
+    return {
         "personal": context["personal"],
         "conflicts": context["conflicts"],
         "news_titles": [n.get("title") for n in (state.get("news") or [])][:20]
@@ -462,28 +463,92 @@ def node_evaluate(state: MRState, deps: WorkflowDeps) -> dict:
             "evidence": item.get("evidence"),
         } for index, item in enumerate(advices)],
     }
+
+
+def _evaluate_once(deps: WorkflowDeps, state: MRState, advices: list[dict]) -> list[dict]:
+    content = deps.subagents.run("evaluation", prompts.EVALUATION.format(
+        context=json.dumps(_evaluation_payload(state, advices), ensure_ascii=False)), tools=[])
+    return _evaluation_verdicts(_json_of(content), len(advices))
+
+
+def _correct_advices(deps: WorkflowDeps, state: MRState, records: dict,
+                     advices: list[dict], fact_errors: list[tuple[int, str]]) -> list[dict] | None:
+    payload = _evaluation_payload(state, advices)
+    payload["candidates"] = payload.pop("advices")
+    payload["fact_errors"] = [{"index": index, "reason": reason} for index, reason in fact_errors]
+    content = deps.subagents.run("correction", prompts.CORRECTION.format(
+        context=json.dumps(payload, ensure_ascii=False)), tools=[])
+    corrected, rejected = _validate_advices(_json_of(content).get("advices"), records)
+    if rejected or len(corrected) != len(advices):
+        return None
+    return corrected
+
+
+def node_evaluate(state: MRState, deps: WorkflowDeps) -> dict:
+    """按档位执行整组评估；事实错误触发修正与追加评估，逐条给出最终结论。"""
+
+    check_cancel(deps.cancel_token)
+    deps.progress and deps.progress.stage_started("evaluation")
+    advice = dict(state.get("advice_result") or {})
+    advices = list(advice.get("advices") or [])
+    tier = state.get("evaluation_tier") or "light"
+    base_count = TIER_BASE_COUNT.get(tier, TIER_BASE_COUNT["light"])
+    if not advices:
+        deps.progress and deps.progress.stage_completed(
+            "evaluation", status="skipped", reason="本轮没有候选建议",
+            summary=f"无候选建议，跳过评估（档位 {tier}）")
+        return {"evaluation_result": {"status": "skipped", "tier": tier,
+                                      "base_count": base_count, "results": []},
+                "advice_result": {**advice, "advices": []}}
+
+    records = _evidence(state, deps, "advice")
+    current = advices
+    verdicts = [{"status": "not_passed", "reason": "未取得评估结论"} for _ in current]
+    base_remaining, extras, evaluations, corrections = base_count, 0, 0, 0
+    rounds: list[dict] = []
+    status, error = "ok", None
     try:
-        content = deps.subagents.run("evaluation", prompts.EVALUATION.format(
-            context=json.dumps(payload, ensure_ascii=False)), tools=[])
-        data = _json_of(content)
-        verdicts = _evaluation_verdicts(data, len(advices))
-        status, note, error = "ok", str(data.get("group_note") or ""), None
+        while evaluations < MAX_TOTAL_EVALUATIONS:
+            fact_errors = [(index, row["reason"]) for index, row in enumerate(verdicts)
+                           if row["status"] == "fact_error"]
+            if fact_errors and extras < MAX_FACT_ERROR_EXTRA:
+                corrected = _correct_advices(deps, state, records, current, fact_errors)
+                if corrected is None:
+                    break  # 修正不可用：保留当前候选与事实错误结论
+                current = corrected
+                corrections += 1
+                extras += 1
+                kind = "fact_error_extra"
+            elif base_remaining > 0:
+                base_remaining -= 1
+                kind = "base"
+            else:
+                break
+            evaluations += 1
+            verdicts = _evaluate_once(deps, state, current)
+            rounds.append({"kind": kind, "results": verdicts})
     except Exception as exc:
         from ..services.cancel import GenerationCancelled
         if isinstance(exc, GenerationCancelled):
             raise
-        verdicts = [{"status": "not_passed", "reason": "评估失败，未取得通过结论"} for _ in advices]
-        status, note, error = "failed", "评估未完成，未取得通过结论", _subagent_error_summary(exc)
-    for item, verdict in zip(advices, verdicts):
+        status, error = "failed", _subagent_error_summary(exc)
+        verdicts = [{"status": "not_passed", "reason": "评估失败，未取得通过结论"} for _ in current]
+    for item, verdict in zip(current, verdicts):
         item["evaluation"] = verdict
     counts = {name: sum(1 for row in verdicts if row["status"] == name) for name in EVALUATION_STATUSES}
+    tier_label = {"light": "轻", "medium": "中", "heavy": "重"}.get(tier, "轻")
     deps.progress and deps.progress.stage_completed(
         "evaluation", status="success" if status == "ok" else "failed",
-        summary=(f"评估 {len(verdicts)} 条：通过 {counts['passed']}，事实错误 {counts['fact_error']}，"
+        summary=(f"评估档位{tier_label}：{evaluations} 次，通过 {counts['passed']}，事实错误 {counts['fact_error']}，"
                  f"未取得结论 {counts['not_passed']}") if status == "ok" else "评估失败，候选标为未取得通过结论",
-        reason=error or "", data={"counts": counts, "group_note": note})
-    return {"evaluation_result": {"status": status, "results": verdicts, "note": note, "error": error},
-            "advice_result": {**advice, "advices": advices}}
+        reason=error or "", data={"tier": tier, "base_count": base_count,
+                                  "evaluations": evaluations, "extras": extras,
+                                  "corrections": corrections, "counts": counts})
+    return {"evaluation_result": {"status": status, "tier": tier, "base_count": base_count,
+                                  "evaluations": evaluations, "extras": extras,
+                                  "corrections": corrections, "results": verdicts,
+                                  "rounds": rounds, "error": error},
+            "advice_result": {**advice, "advices": current}}
 
 
 def _selected_with_urls(state: MRState, cat: str) -> list[dict]:

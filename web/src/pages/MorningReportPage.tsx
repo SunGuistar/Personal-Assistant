@@ -8,7 +8,7 @@ import {
 import {
   fetchActiveProgress, fetchProgress, HistoryItem, ProgressSnapshot,
   stopRun,
-  Report, StageInfo,
+  Report, StageInfo, EvaluationTier,
   useMorningHistory, useMorningReport, useRegenerate,
 } from "../api/morning";
 import { MorningTokenUsage } from "../components/MorningTokenUsage";
@@ -74,6 +74,7 @@ export function MorningReportPage() {
             running={taskActive}
             runId={runId}
             runStatus={runStatus}
+            lockedTier={active?.run?.evaluation_tier}
             onSnapshot={acceptSnapshot}
             onSubmitted={(id) => {
               setActive({ run: { id, run_date: "", kind: "generate", status: "pending",
@@ -137,11 +138,12 @@ export function MorningReportPage() {
   );
 }
 
-function GenerationActions({ running, runId, runStatus, published, onSubmitted, onSnapshot }: {
+function GenerationActions({ running, runId, runStatus, published, lockedTier, onSubmitted, onSnapshot }: {
   published?: boolean;
   running: boolean; // 后端活动任务存在即禁用生成按钮（多标签页经 5s 轮询同步）
   runId: number | null;
   runStatus?: string;
+  lockedTier?: string | null;
   onSubmitted: (runId: number) => void;
   onSnapshot: (snapshot: ProgressSnapshot) => void;
 }) {
@@ -149,15 +151,19 @@ function GenerationActions({ running, runId, runStatus, published, onSubmitted, 
   const qc = useQueryClient();
   const [busy, setBusy] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [tier, setTier] = useState<EvaluationTier>("light");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   useEffect(() => {
     if (!running) setStopping(false); // 任务离开活动态后复位停止按钮
+  }, [running]);
+  useEffect(() => {
+    if (!running) setTier("light"); // 任务结束后恢复轻档
   }, [running]);
   const run = async () => {
     setBusy(true);
     setErrorMessage(null);
     try {
-      const res = await regenerate.mutateAsync({});
+      const res = await regenerate.mutateAsync({ evaluation_tier: tier });
       onSubmitted(res.run_id); // 立即切换，不等 /status 轮询
       setTimeout(() => qc.invalidateQueries({ queryKey: ["morning"] }), 8000);
     } catch (e) {
@@ -168,6 +174,7 @@ function GenerationActions({ running, runId, runStatus, published, onSubmitted, 
     }
   };
   const disabled = busy || running;
+  const shownTier = (running ? lockedTier : null) ?? tier;
   const stopInProgress = stopping || runStatus === "stopping";
   const stop = async () => {
     if (runId == null) return;
@@ -187,6 +194,20 @@ function GenerationActions({ running, runId, runStatus, published, onSubmitted, 
   };
   return (
     <div className="flex items-center gap-2">
+      <label className="flex items-center gap-1 text-xs text-neutral-500 dark:text-neutral-400">
+        评估档位
+        <select
+          aria-label="评估档位"
+          value={shownTier}
+          disabled={disabled}
+          onChange={(event) => setTier(event.target.value as EvaluationTier)}
+          className="rounded border border-neutral-300 bg-transparent px-1 py-0.5 text-xs disabled:opacity-60 dark:border-neutral-600"
+        >
+          <option value="light">轻</option>
+          <option value="medium">中</option>
+          <option value="heavy">重</option>
+        </select>
+      </label>
       {published !== undefined && (
         <Button size="sm" disabled={disabled} onClick={run}>
           <RefreshCw className={cn("mr-1 h-4 w-4", busy && "animate-spin")} />

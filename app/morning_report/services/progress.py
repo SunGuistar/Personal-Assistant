@@ -267,6 +267,7 @@ def snapshot(mr: Session, run_id: int, stall_seconds: int = 150) -> dict:
     return {
         "run": {
             "id": run.id, "run_date": run.run_date, "kind": run.kind, "status": run.status,
+            "evaluation_tier": run.evaluation_tier or "light",
             "error": run.error, "started_at": run.started_at, "finished_at": run.finished_at,
             "version_id": version_id,
         },

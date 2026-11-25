@@ -177,6 +177,33 @@ describe("MorningReportPage", () => {
     expect(ids[1]).not.toBe(ids[0]);
   });
 
+  it("默认轻档，可切换档位并随生成提交", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const base = makeFetchMock();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "/api/morning/regenerate") {
+        bodies.push(JSON.parse(String(init?.body)));
+        return new Response(JSON.stringify({ run_id: 42, status: "pending" }), { status: 202 });
+      }
+      return base(input, init);
+    }));
+    renderPage();
+    const select = await screen.findByLabelText("评估档位");
+    expect(select).toHaveValue("light");
+    fireEvent.change(select, { target: { value: "heavy" } });
+    fireEvent.click(await screen.findByText("重新生成"));
+    await waitFor(() => expect(bodies).toHaveLength(1));
+    expect(bodies[0].evaluation_tier).toBe("heavy");
+  });
+
+  it("生成期间显示并锁定后端档位", async () => {
+    vi.stubGlobal("fetch", makeProgressFetchMock({ tier: "medium" }));
+    renderPage();
+    const select = await screen.findByLabelText("评估档位");
+    await waitFor(() => expect(select).toBeDisabled());
+    expect(select).toHaveValue("medium");
+  });
+
   it("发布后的工具栏只保留重新生成入口，停用重新组装和完整重算", async () => {
     renderPage();
     expect(await screen.findByRole("button", { name: "重新生成" })).toBeEnabled();
@@ -217,11 +244,12 @@ const STAGES = [
     last_event_at: null, data: null },
 ];
 
-function makeProgressFetchMock(overrides: { active?: boolean; status?: string } = {}) {
+function makeProgressFetchMock(overrides: { active?: boolean; status?: string; tier?: string } = {}) {
   const base = makeFetchMock();
   const snap = {
     run: { id: 9, run_date: "2026-11-11", kind: "generate",
-           status: overrides.status ?? "running", error: null,
+           status: overrides.status ?? "running", evaluation_tier: overrides.tier ?? "light",
+           error: null,
            started_at: "2026-11-11T12:00:00+08:00", finished_at: null },
     stages: STAGES,
     recent: [{ id: 1, at: "2026-11-11T12:00:20+08:00", stage: "collect", level: "info",

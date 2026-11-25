@@ -96,6 +96,8 @@ export function useMorningReport(reportDate?: string, versionNo?: number) {
 export const useMorningHistory = () =>
   useQuery({ queryKey: ["morning", "history"], queryFn: () => api<{ items: HistoryItem[] }>("/morning/history") });
 
+export type EvaluationTier = "light" | "medium" | "heavy";
+
 const PENDING_SUBMISSION_KEY = "morning.pending-submission";
 let pendingSubmissionId: string | null = null;
 
@@ -125,7 +127,7 @@ function writePendingSubmissionId(id: string | null): void {
 export function useRegenerate() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (args: { report_date?: string } = {}) => {
+    mutationFn: async (args: { report_date?: string; evaluation_tier?: EvaluationTier } = {}) => {
       const clientRequestId = readPendingSubmissionId() ?? newSubmissionId();
       writePendingSubmissionId(clientRequestId);
       try {
@@ -183,6 +185,7 @@ export interface ProgressSnapshot {
     run_date: string;
     kind: string;
     status: string;
+    evaluation_tier?: string | null;
     error: string | null;
     started_at: string | null;
     finished_at: string | null;
