@@ -19,7 +19,7 @@ from urllib.parse import quote, urlsplit
 from langgraph.graph import END, StateGraph
 
 from ..services import stage_cache
-from ..services.cancel import check_cancel
+from ..services.cancel import GenerationCancelled, check_cancel
 from . import prompts
 
 logger = logging.getLogger(__name__)
@@ -126,13 +126,13 @@ def _safe_url(url) -> str:
 
 
 def assemble_ai_list(items: list[dict]) -> str:
-    """把当期 AIHOT 日报条目组装为 Markdown 列表（全部去重后标题+链接，顺序=日报展示顺序）。"""
+    """把当期 AIHOT 日报条目组装为 Markdown 列表（不去重，顺序=日报展示顺序）。"""
 
     lines = []
     for it in items:
         title = _md_escape_title(str(it.get("title") or "").strip()) or "（无标题）"
         url = _safe_url(it.get("url") or it.get("source_url") or "")
-        lines.append(f"- [{title}]({url})" if url else f"- {title}")
+        lines.append(f"- [{title}]({url})" if url else f"- {title}（暂无来源链接）")
     return "\n".join(lines) if lines else "（本期 AIHOT 日报不可用或无条目，AI 资讯列表缺失）"
 
 
@@ -176,23 +176,13 @@ def inject_ai_list(draft: str, block: str) -> tuple[str, bool]:
 # ---------- 节点 ----------
 
 def _limit_selection(selection: dict, news: list[dict]) -> dict:
+    """V3 不去重：按来源顺序保留前 10 条，同标题或同链接的独立条目分别保留。"""
+
     output = dict(selection)
     for category in ("domestic", "international"):
         pool = {n["id"]: n for n in news if n["category"] == category}
-        seen = set()
-        chosen = []
-        for item in selection.get(category, []):
-            if not isinstance(item, dict) or item.get("id") not in pool:
-                continue
-            source = pool[item["id"]]
-            key = (("group", source["event_group_id"]) if source.get("event_group_id") is not None
-                   else ("item", source["id"]))
-            if key in seen:
-                continue
-            seen.add(key)
-            chosen.append(item)
-            if len(chosen) == 10:
-                break
+        chosen = [item for item in selection.get(category, [])
+                  if isinstance(item, dict) and item.get("id") in pool][:10]
         output[category] = chosen
     return output
 
@@ -355,7 +345,7 @@ def node_advice(state: MRState, deps: WorkflowDeps) -> dict:
 
 
 def _selected_with_urls(state: MRState, cat: str) -> list[dict]:
-    """把资讯分析选中的条目补上 summary 与 source_url（主编只能用材料内链接）。"""
+    """把资讯分析选中的条目补上 summary、source_url 与来源名称（只能使用材料内链接）。"""
 
     sel = state["news_selection"].get(cat) or []
     by_id = {n["id"]: n for n in state["news"]}
@@ -366,6 +356,7 @@ def _selected_with_urls(state: MRState, cat: str) -> list[dict]:
             "title": item.get("title") or src_news.get("title"),
             "summary": src_news.get("summary", ""),
             "url": src_news.get("source_url", ""),
+            "source_name": src_news.get("source_name", ""),
             "why": item.get("why", ""),
             "value": item.get("value", ""),
         })
@@ -384,7 +375,9 @@ def _source_news_block(state, category):
         summary = source.get("summary") or "（来源未提供可用摘要，未补写）"
         if len(summary) > 240:
             summary = summary[:240] + "…（来源摘录）"
-        lines.append(f"- **[{title}]({link})**\n  {summary}\n  发布时间：{source.get('published_at') or '未知'} · 来源：中国新闻网")
+        head = f"- **[{title}]({link})**" if link else f"- **{title}**（暂无来源链接）"
+        source_name = source.get("source_name") or "中国新闻网"
+        lines.append(f"{head}\n  {summary}\n  来源：{source_name}")
     error = state.get("news_errors", {}).get(category)
     if error:
         lines.insert(0, "资讯暂缺：" + error)
@@ -420,15 +413,10 @@ def assemble_overview(state: MRState) -> str:
     chosen.extend((item, "技巧与观点") for item in daily
                   if item.get("section_label") in ("技巧与观点", "讨论与观点"))
     lines = []
-    seen = set()
     for item, label in chosen:
         url = _safe_url(item.get("url") or item.get("source_url") or "")
-        key = (url or str(item.get("id") or item.get("title")), label)
-        if key in seen:
-            continue
-        seen.add(key)
         title = _md_escape_title(str(item.get("title") or "（无标题）"))
-        title = f"[{title}]({url})" if url else title
+        title = f"[{title}]({url})" if url else f"{title}（暂无来源链接）"
         summary = str(item.get("summary") or "暂无来源摘要").strip().replace("\n", " ").replace("\r", " ")
         lines.append(f"- {title}【{label}】\n  {summary}")
     return "\n\n".join(lines) or "（本期暂无可用速览资讯）"
@@ -482,12 +470,27 @@ def node_publish(state: MRState, deps: WorkflowDeps) -> dict:
     deps.progress and deps.progress.stage_started("publish")
     from sqlalchemy import func as sqla_func
     from sqlalchemy import select as sqla_select
+    from sqlalchemy import update
 
-    from ..models import ReportVersion
+    from ..models import ReportVersion, RunRecord, RunStage
+    from ..services.progress import PUBLISHABLE_RUN_STATUS, _now, complete_publication_stage
     from ..services.report_news_content import build_news_content
     from ..services.report_assembly import build_yesterday
 
+    degraded = (
+        state.get("coverage_notes")
+        or state.get("personal", {}).get("source_meta", {}).get("status") in ("failed", "empty")
+        or any(state[key].get("status") == "failed" for key in ("goal_result", "advice_result"))
+    )
+    status = "degraded" if degraded and state.get("generation_mode") != "reassemble" else "success"
+    finished_at = _now()
     with deps.mr_session_factory() as mr:
+        # 先争用同一条运行记录的写事务。停止和正式发布只能有一方先提交。
+        claimed = mr.execute(update(RunRecord).where(
+            RunRecord.id == state["run_id"], RunRecord.status.in_(PUBLISHABLE_RUN_STATUS),
+        ).values(status=status, finished_at=finished_at, snapshot_id=state["snapshot_id"]))
+        if not claimed.rowcount and (deps.progress is not None or mr.get(RunRecord, state["run_id"]) is not None):
+            raise GenerationCancelled()
         existing = mr.execute(
             sqla_select(sqla_func.max(ReportVersion.version_no))
             .where(ReportVersion.report_date == state["report_date"])
@@ -521,9 +524,18 @@ def node_publish(state: MRState, deps: WorkflowDeps) -> dict:
         )
         mr.add(ver)
         mr.flush()
+        if claimed.rowcount:
+            details = complete_publication_stage(mr, ver, finished_at)
+            collect_stage = mr.scalar(sqla_select(RunStage).where(
+                RunStage.run_id == ver.run_id, RunStage.stage == "collect"))
+            if collect_stage is not None and state.get("generation_mode") != "reassemble":
+                collect_stage.data = {**(collect_stage.data or {}), "selected_by_category": {
+                    category: len(state["news_selection"].get(category, []))
+                    for category in ("domestic", "international", "ai")}}
+        else:  # 独立工作流调用没有配套的任务记录。
+            details = {"version_id": ver.id, "version_no": ver.version_no, "is_primary": ver.is_primary}
         mr.commit()
-        return {"publish": {"version_id": ver.id, "version_no": ver.version_no,
-                            "is_primary": ver.is_primary}}
+        return {"publish": details, "status": status}
 
 
 # ---------- 图装配 ----------

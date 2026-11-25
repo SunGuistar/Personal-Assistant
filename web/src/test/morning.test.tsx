@@ -81,12 +81,13 @@ describe("MorningReportPage", () => {
   beforeEach(() => {
     vi.stubGlobal("fetch", makeFetchMock());
     localStorage.clear();
+    sessionStorage.clear();
   });
 
-  it("渲染晨报正文（五部分正文可见，标注主报告）", async () => {
+  it("渲染当日晨报正文、报告日和版本", async () => {
     renderPage();
     await waitFor(() => expect(screen.getByText("今天值得关注的事。")).toBeInTheDocument());
-    expect(screen.getByText(/版本 v1（主报告）/)).toBeInTheDocument();
+    expect(screen.getByText("2026-11-10 · 版本 v1")).toBeInTheDocument();
     expect(screen.getAllByText("今日晨报").length).toBeGreaterThan(0);
   });
 
@@ -128,32 +129,59 @@ describe("MorningReportPage", () => {
       const calls = fetchMock.mock.calls.map((c) => String(c[0]));
       expect(calls.some((u) => u.includes("/api/morning/regenerate"))).toBe(true);
     });
-    // 提交成功后两个按钮立即禁用（onSubmitted 置 active，不依赖 5s 轮询）
+    // 提交成功后重新生成入口立即禁用（onSubmitted 置 active，不依赖 5s 轮询）
     await waitFor(() => {
       expect(screen.getByText("重新生成").closest("button")).toBeDisabled();
-      expect(screen.getByText("重新组装").closest("button")).toBeDisabled();
     });
   });
 
-  it("重新组装发送当前版本ID，与重新生成互斥且移除完整重算", async () => {
+  it("提交回执丢失后重试沿用同一提交标识", async () => {
+    const ids: string[] = [];
+    let attempts = 0;
     const base = makeFetchMock();
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).includes("/api/morning/reassemble")) return new Response(JSON.stringify({ run_id: 43 }), { status: 202 });
-      return base(input as RequestInfo, init);
-    });
-    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "/api/morning/regenerate") {
+        ids.push(JSON.parse(String(init?.body)).client_request_id);
+        attempts += 1;
+        if (attempts === 1) throw new TypeError("Failed to fetch");
+        return new Response(JSON.stringify({ run_id: 42, status: "pending" }), { status: 202 });
+      }
+      return base(input, init);
+    }));
     renderPage();
-    await screen.findByText("今天值得关注的事。");
+    fireEvent.click(await screen.findByText("重新生成"));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("提交失败"));
+    fireEvent.click(screen.getByText("重新生成"));
+    await waitFor(() => expect(attempts).toBe(2));
+    expect(ids[0]).toBeTruthy();
+    expect(ids[1]).toBe(ids[0]);
+  });
+
+  it("提交冲突只提示，下一次点击使用新的提交标识", async () => {
+    const ids: string[] = [];
+    const base = makeFetchMock();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "/api/morning/regenerate") {
+        ids.push(JSON.parse(String(init?.body)).client_request_id);
+        return new Response(JSON.stringify({
+          detail: { code: "task_conflict", message: "已有一期生成在进行中，请勿重复提交" },
+        }), { status: 409 });
+      }
+      return base(input, init);
+    }));
+    renderPage();
+    fireEvent.click(await screen.findByText("重新生成"));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("已有一期生成在进行中"));
+    fireEvent.click(screen.getByText("重新生成"));
+    await waitFor(() => expect(ids).toHaveLength(2));
+    expect(ids[1]).not.toBe(ids[0]);
+  });
+
+  it("发布后的工具栏只保留重新生成入口，停用重新组装和完整重算", async () => {
+    renderPage();
+    expect(await screen.findByRole("button", { name: "重新生成" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "重新组装" })).not.toBeInTheDocument();
     expect(screen.queryByText("完整重算")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByText("重新组装"));
-    await waitFor(() => {
-      const call = fetchMock.mock.calls.find(call => String(call[0]).includes("/api/morning/reassemble"));
-      expect(call).toBeDefined();
-      expect(JSON.parse(String(call![1]?.body))).toEqual({ version_id: 1 });
-      expect(screen.getByText("重新生成").closest("button")).toBeDisabled();
-      expect(screen.getByText("重新组装").closest("button")).toBeDisabled();
-    });
-    expect(fetchMock.mock.calls.some(call => String(call[0]).includes("/api/morning/regenerate"))).toBe(false);
   });
 
   it("保留生成进度，移除晨报助手与 Memory 管理且不请求其接口", async () => {
@@ -240,7 +268,7 @@ describe("生成进度面板", () => {
       expect(screen.queryByText("进行中")).not.toBeInTheDocument();
       expect(screen.queryByRole("status")).not.toBeInTheDocument();
       expect(connections[0].close).toHaveBeenCalled();
-      expect(screen.getByText("重新生成").closest("button")).not.toBeDisabled();
+      expect(screen.getByRole("button", { name: "重新生成" })).toBeEnabled();
     } finally {
       view.unmount();
       vi.stubGlobal("EventSource", originalEventSource);
@@ -323,14 +351,11 @@ describe("生成进度面板", () => {
     await waitFor(() => expect(screen.queryByText("尝试次数")).not.toBeInTheDocument());
   });
 
-  it("任务运行期间两个生成按钮同时禁用", async () => {
+  it("任务运行期间重新生成入口禁用", async () => {
     vi.stubGlobal("fetch", makeProgressFetchMock({ active: true }));
     renderPage();
     await waitFor(() => expect(screen.getByText("生成进度")).toBeInTheDocument());
-    const reuse = screen.getByText("重新生成").closest("button")!;
-    const full = screen.getByText("重新组装").closest("button")!;
-    expect(reuse).toBeDisabled();
-    expect(full).toBeDisabled();
+    expect(await screen.findByRole("button", { name: "重新生成" })).toBeDisabled();
   });
 
   it("任务终态后按钮恢复可点击", async () => {
@@ -340,11 +365,48 @@ describe("生成进度面板", () => {
     await waitFor(() => {
       expect(screen.getByText("重新生成").closest("button")).not.toBeDisabled();
     });
-    expect(screen.getByText("重新组装").closest("button")).not.toBeDisabled();
   });
 });
 
 describe("停止生成", () => {
+  it("重新打开页面能区分运行中断，并可手动重新生成", async () => {
+    const base = makeProgressFetchMock({ active: false, status: "interrupted" });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await base(input, init);
+      if (!String(input).includes("/progress")) return response;
+      const snap = await response.json();
+      snap.run.error = "进程重启，任务中断（可重新提交）";
+      return new Response(JSON.stringify(snap), { status: 200 });
+    }));
+    renderPage();
+    expect(await screen.findByText("运行中断")).toBeInTheDocument();
+    expect(screen.getByText("进程重启，任务中断（可重新提交）")).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "重新生成" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "停止生成" })).toBeDisabled();
+  });
+
+  it("重新打开停止中的任务时保持停止提示并禁用重复操作", async () => {
+    vi.stubGlobal("fetch", makeProgressFetchMock({ active: true, status: "stopping" }));
+    renderPage();
+    expect(await screen.findByRole("button", { name: "正在停止…" })).toBeDisabled();
+    expect(await screen.findByRole("button", { name: "重新生成" })).toBeDisabled();
+  });
+
+  it("重新打开页面时显示活动任务的原报告日", async () => {
+    const base = makeProgressFetchMock({ active: true, status: "running" });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await base(input, init);
+      if (!String(input).includes("/progress")) return response;
+      const snap = await response.json();
+      snap.run.run_date = "2026-11-24";
+      return new Response(JSON.stringify(snap), { status: 200 });
+    }));
+
+    renderPage();
+
+    expect(await screen.findByText("报告日 2026-11-24")).toBeInTheDocument();
+  });
+
   it("活动任务时停止按钮可用；确认后请求停止并进入正在停止；任务终态后复位", async () => {
     let stopCalls = 0;
     const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
@@ -420,21 +482,78 @@ it("资讯缺失的采集步骤显示黄色感叹号", async () => {
 
 it("默认报告为空时显示首次生成提示，不显示请求失败", async () => {
   const base = makeFetchMock();
-  vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => String(input) === "/api/morning/report"
+  vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => String(input) === "/api/morning/report?scope=today"
     ? Promise.resolve(new Response("null", { status: 200 })) : base(input, init)));
   renderPage();
-  expect(await screen.findByText("尚未生成晨报。")).toBeInTheDocument();
+  expect(await screen.findByText("今日尚未发布")).toBeInTheDocument();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-  expect(screen.getByText("重新生成").closest("button")).not.toBeDisabled();
+  expect(screen.getByRole("button", { name: "生成今日晨报" })).toBeEnabled();
+});
+
+it("首份晨报发布后切换到当日正文及重新生成", async () => {
+  const base = makeFetchMock();
+  let published = false;
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url === "/api/morning/report?scope=today") {
+      return Response.json(published ? { ...REPORT, generation_mode: "manual" } : null);
+    }
+    if (url === "/api/morning/regenerate") {
+      published = true;
+      return Response.json({ run_id: 42 }, { status: 202 });
+    }
+    return base(input, init);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  renderPage();
+  expect(await screen.findByText("今日尚未发布")).toBeInTheDocument();
+  expect(screen.queryByText("今天值得关注的事。")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "生成今日晨报" }));
+  expect(await screen.findByText("今天值得关注的事。")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "重新生成" })).toBeInTheDocument();
+  expect(fetchMock).toHaveBeenCalledWith("/api/morning/regenerate", expect.objectContaining({ method: "POST" }));
+  expect(fetchMock.mock.calls.some(([input]) => String(input) === "/api/morning/report")).toBe(false);
+});
+
+it("跨北京时间午夜切换到当日空状态，仍能从历史打开昨日正文", async () => {
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-11-10T23:59:00+08:00"));
+  const base = makeFetchMock();
+  let nextDay = false;
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) === "/api/morning/report?scope=today") {
+      return Response.json(nextDay ? null : REPORT);
+    }
+    return base(input, init);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  try {
+    renderPage();
+    expect(await screen.findByText("今天值得关注的事。")).toBeInTheDocument();
+    nextDay = true;
+    clock.mockReturnValue(Date.parse("2026-11-11T00:00:00+08:00"));
+    fireEvent(document, new Event("visibilitychange"));
+    expect(await screen.findByText("今日尚未发布")).toBeInTheDocument();
+    expect(screen.queryByText("今天值得关注的事。")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "生成今日晨报" })).toBeEnabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "历史晨报" }));
+    fireEvent.click(await screen.findByText("2026-11-10"));
+    expect(await screen.findByText("今天值得关注的事。")).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/morning/report?report_date=2026-11-10&version_no=1", expect.anything(),
+    );
+  } finally {
+    clock.mockRestore();
+  }
 });
 
 it("真实报告请求失败时显示加载错误，不能伪装成空库", async () => {
   const base = makeFetchMock();
-  vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => String(input) === "/api/morning/report"
+  vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => String(input) === "/api/morning/report?scope=today"
     ? Promise.resolve(new Response(JSON.stringify({ detail: { code: "internal", message: "failed" } }), { status: 500 })) : base(input, init)));
   renderPage();
   expect(await screen.findByRole("alert")).toHaveTextContent("晨报加载失败");
-  expect(screen.queryByText("尚未生成晨报。")).not.toBeInTheDocument();
+  expect(screen.queryByText("今日尚未发布")).not.toBeInTheDocument();
 });
 
 it("兼容无任务且未返回recent的旧进度响应，不读取undefined.length", async () => {
@@ -444,11 +563,11 @@ it("兼容无任务且未返回recent的旧进度响应，不读取undefined.len
     if (url.includes("/progress/active")) return Promise.resolve(new Response(JSON.stringify({
       run: null, stages: [], active: false, server_now: new Date().toISOString(),
     }), { status: 200 }));
-    if (url === "/api/morning/report") return Promise.resolve(new Response("null", { status: 200 }));
+    if (url === "/api/morning/report?scope=today") return Promise.resolve(new Response("null", { status: 200 }));
     return base(input, init);
   }));
   renderPage();
-  expect(await screen.findByText("尚未生成晨报。")).toBeInTheDocument();
+  expect(await screen.findByText("今日尚未发布")).toBeInTheDocument();
   expect(await screen.findByText("今天还没有生成任务。")).toBeInTheDocument();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });

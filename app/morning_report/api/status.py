@@ -10,10 +10,9 @@ from sqlalchemy.orm import Session
 
 from ..models import NewsItem, RunRecord
 from ..db import current_version
-from ..config import MRSettings
 from ..schemas import PersonalContextOut, RunOut, StatusOut
 from ..services import hub_readonly
-from .deps import get_hub_session, get_mr_session, get_mr_settings
+from .deps import get_hub_session, get_mr_session
 
 router = APIRouter()
 
@@ -25,7 +24,6 @@ def _today_cst() -> str:
 @router.get("/status", response_model=StatusOut)
 def get_status(
     mr: Session = Depends(get_mr_session),
-    settings: MRSettings = Depends(get_mr_settings),
 ) -> StatusOut:
     today = _today_cst()
     run = mr.execute(
@@ -45,7 +43,7 @@ def get_status(
     return StatusOut(
         db_ok=True,
         mr_schema_version=current_version(mr.get_bind()),
-        schedule_enabled=settings.schedule_enabled,
+        schedule_enabled=False,
         today=today,
         today_run={
             "id": run.id, "status": run.status, "error": run.error,

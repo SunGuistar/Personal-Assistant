@@ -10,11 +10,12 @@ def test_upgrade_old_database_preserves_news_and_defaults(tmp_path):
     engine = db.make_engine(tmp_path / "old.db")
     with engine.begin() as conn:
         conn.execute(text("CREATE TABLE news_items (id INTEGER PRIMARY KEY, title TEXT)"))
+        conn.execute(text("CREATE TABLE run_records (id INTEGER PRIMARY KEY, stop_reason TEXT, stopped_at TEXT)"))
         conn.execute(text("INSERT INTO news_items VALUES (1, 'old news')"))
         conn.execute(text("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT)"))
         for version in (1, 2, 3):
             conn.execute(text("INSERT INTO schema_migrations (version) VALUES (:v)"), {"v": version})
-    assert db.run_migrations(engine) == [4, 5]
+    assert db.run_migrations(engine) == [4, 5, 6]
     assert db.run_migrations(engine) == []
     with engine.connect() as conn:
         assert conn.execute(text("SELECT title, is_important FROM news_items")).one() == ("old news", 0)

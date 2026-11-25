@@ -159,7 +159,7 @@ def test_pipeline_full_flow(fclient):
         assert all(r.raw_ref["time_confidence"] == "day_only" for r in clues)
 
 
-def test_pipeline_dedup_across_sources(fclient):
+def test_pipeline_keeps_same_title_entries_without_merging(fclient):
     from app.morning_report.adapters import NewsCandidate
     candidates = [NewsCandidate("domestic", "重要政策公布", "摘要", "中国新闻网", f"https://example.com/{i}", "2026-11-09T10:00:00+08:00", "chinanews", {"rank": i}) for i in (1, 2)]
     with respx.mock(assert_all_called=False) as rspx:
@@ -169,7 +169,11 @@ def test_pipeline_dedup_across_sources(fclient):
             with fclient.app.state.mr_session_factory() as mr:
                 run = news_pipeline.create_collect_run(mr, "2026-11-10")
                 summary = news_pipeline.run_collect(mr, run.id)
-    assert summary["duplicates_merged"] > 0
+                saved = mr.execute(select(NewsItem).where(
+                    NewsItem.run_id == run.id, NewsItem.category == "domestic")).scalars().all()
+    assert summary["duplicates_merged"] == 0
+    assert [row.source_url for row in saved] == ["https://example.com/1", "https://example.com/2"]
+    assert all(row.title == "重要政策公布" for row in saved)
 
 
 def test_pipeline_source_failure_degraded(fclient):

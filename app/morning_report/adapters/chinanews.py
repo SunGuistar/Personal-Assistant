@@ -220,29 +220,31 @@ def parse_hot_ranking(html: str, category: str) -> list[NewsCandidate]:
                     self.hot_depth = None
                 self.depth = max(0, self.depth - 1)
     parser = Ranking(); parser.feed(html)
-    rows, seen = [], set()
-    for position, (href, title) in enumerate(parser.rows, 1):
+    rows = []
+    for position, (href, title) in enumerate(parser.rows[:10], 1):
         url = urljoin(HOT_PAGES[category], href)
         parsed = urlparse(url)
         if parsed.hostname not in ("www.chinanews.com.cn", "www.chinanews.com") or not re.search(r"/20\d{2}/\d{2}-\d{2}/\d+\.shtml$", parsed.path):
             continue
         url = "https://www.chinanews.com.cn" + parsed.path
-        if url in seen or not title:
+        if not title:
             continue
-        seen.add(url)
         rows.append(NewsCandidate(category, title, "", "中国新闻网", url, None, "chinanews",
             {"selection_kind": "official_hotlist", "rank": position,
              "ranking_basis": "官方页面热点排行顺序；未公开点击数、热度算法及榜单更新时间",
              "ranking_page": HOT_PAGES[category], "fetched_at": datetime.now(CST).isoformat()}))
-        if len(rows) == 10:
-            break
     return rows
 
 
-def fetch_hot_ranked(category: str, window_start: str, window_end: str, cancel_check=None):
+def fetch_hot_ranked(category: str, window_start: str, window_end: str, cancel_check=None, *,
+                     report_day_is_current=None):
     from .article import fetch_article
     from .http_common import FetchError
-    rows = parse_hot_ranking(fetch_text(HOT_PAGES[category]), category)
+    page = HOT_PAGES[category]
+    html = fetch_text(page)
+    if report_day_is_current is not None and not report_day_is_current():
+        raise FetchError(page, "已换日，未取得该报告日的榜单")
+    rows = parse_hot_ranking(html, category)
     if not rows:
         raise FetchError(HOT_PAGES[category], "官方热点排行为空或页面结构变化")
     output = []

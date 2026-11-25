@@ -1,10 +1,11 @@
-"""采集管线：中新网官方热点排行与 AIHOT 当期日报 → 校验去重 → 持久化。
+"""采集管线：中新网官方热点排行与 AIHOT 当期日报 → 持久化。
 
-规则（V0.6 §4.1 / V0.6.1 §4）：
+规则（V3 T04）：
 - 国内/国际按采集时官方热点榜收录，不按发布时间筛选；缺失时间保留并如实展示。
 - AI 资讯以 AIHOT 最新日报为唯一来源：日报成员按"属于当期日报"收录，不受逐条原文发布时间的窗口限制
-  （日报归属窗口与原文发布时间分开记录）；日期不符/结构异常/接口失败走来源失败降级，不用旧日报冒充。
-- 中新网两类官方热点排行各只检查前 10 条；相同事件只保留代表，不补其他来源，不删除历史。
+  （日报归属窗口与原文发布时间分开记录）；日期不符/访问失败/异常响应走可区分的来源失败降级，不用旧日报冒充。
+- 中新网两类官方热点排行各只检查前 10 条；保留原榜单顺序与独立条目，不去重、不补其他来源。
+- 跨午夜任务不重新获取外部资讯，只沿用原报告日已取得的材料；缺失时说明「已换日」。
 - 单个或全部来源缺失均不阻塞个人部分：记录真实错误与覆盖缺口，run 状态 degraded。
 """
 
@@ -28,12 +29,12 @@ logger = logging.getLogger(__name__)
 CST = timezone(timedelta(hours=8))
 # 事件归组：标题字符 bigram Jaccard 阈值（保守偏高，宁可漏归不可误并）
 EVENT_GROUP_THRESHOLD = 0.55
-# 延续 AIHOT 日报字段和版本校验，国内/国际旧采集策略不再复用。
-COLLECTION_STRATEGY = "cnn_official_hot10_v5_no_time_ai_daily"
+# 旧策略已合并过独立条目，不能用于新报告。
+COLLECTION_STRATEGY = "cnn_official_hot10_v6_independent_ai_daily"
 
 
 def saved_category_counts(mr: Session, collect_run_id: int) -> dict[str, int]:
-    """本次采集实际保存的分类计数（精确去重后，含无可靠时间的线索）。"""
+    """本次采集实际保存的分类计数，含无可靠时间的条目。"""
     counts = {"domestic": 0, "international": 0, "ai": 0}
     counts.update(dict(mr.execute(
         select(NewsItem.category, func.count(NewsItem.id))
@@ -54,14 +55,19 @@ def collection_needs_refresh(mr: Session, collect_run_id: int) -> bool:
 
 def category_errors(summary: dict, counts: dict | None = None) -> dict[str, str]:
     """按新闻类别保留真实来源错误；无候选也明确说明，不阻止个人部分生成。"""
+
     counts = counts if counts is not None else summary.get("by_category", {})
     failures = summary.get("source_failures") or {}
+    gaps = summary.get("fetch_gaps") or {}
     errors = {}
     for category, source, label in (("domestic", "chinanews_domestic", "中新网国内"),
                                     ("international", "chinanews_international", "中新网国际"),
                                     ("ai", "aihot", "AIHOT")):
-        if source in failures:
-            errors[category] = f"{label}获取失败：{failures[source]}"
+        if category in gaps:
+            errors[category] = gaps[category]
+        elif source in failures:
+            prefix = "AIHOT：" if source == "aihot" else f"{label}获取失败："
+            errors[category] = prefix + failures[source]
         elif counts.get(category) == 0:
             errors[category] = f"{label}本期没有可用资讯"
     return errors
@@ -145,36 +151,12 @@ def _category_counts(items: list[NewsCandidate]) -> dict:
     return {cat: sum(i.category == cat for i in items) for cat in ("domestic", "international", "ai")}
 
 
-def _same_event(a: NewsCandidate, b: NewsCandidate) -> bool:
-    return (a.source_url.rstrip("/") == b.source_url.rstrip("/") or
-            a.category in ("domestic", "international") and a.category == b.category and _jaccard(_bigrams(a.title), _bigrams(b.title)) >= EVENT_GROUP_THRESHOLD)
-
-
-def _merge_candidates(items: list[NewsCandidate]) -> tuple[list[NewsCandidate], int]:
-    # 时间可靠的新闻优先；同事件保留单一代表，将其余报道来源记在元信息。
-    trusted = ("新华社", "新华网", "央视", "中国新闻网", "中新网", "人民日报")
-    ordered = sorted(items, key=lambda i: (i.published_at is None,
-        not any(name in i.source_name for name in trusted), not bool(i.summary),
-        i.raw.get("selection_kind") == "featured", i.adapter == "remoshuang"))
-    out = []
-    merged = 0
-    for item in ordered:
-        representative = next((saved for saved in out if _same_event(saved, item)), None)
-        if representative is not None:
-            representative.raw.setdefault("related_sources", []).append({
-                "source_name": item.source_name, "url": item.source_url, "title": item.title,
-                "published_at": item.published_at, "summary": item.summary,
-                "selection_kind": item.raw.get("selection_kind"), "rank": item.raw.get("rank")})
-            merged += 1
-            continue
-        out.append(item)
-    return out, merged
-
-
-def run_collect(mr: Session, run_id: int, cancel_token=None) -> dict:
+def run_collect(mr: Session, run_id: int, cancel_token=None, *, allow_network: bool = True,
+                report_day_is_current=None) -> dict:
     """执行一期采集（run_record 已建好 pending）。返回覆盖摘要。
 
     cancel_token：源之间的协作式取消检查点（正在进行的 HTTP 请求自然完成后停止）。
+    allow_network=False：跨午夜任务只登记缺口，不重新获取外部资讯。
     """
 
     from .cancel import GenerationCancelled, check_cancel
@@ -187,37 +169,56 @@ def run_collect(mr: Session, run_id: int, cancel_token=None) -> dict:
     tracker.stage_started("collect", f"窗口 {run.window_start[:16]} ~ {run.window_end[:16]}")
     log_run(mr, run_id, "collect", f"开始采集，窗口 {run.window_start} ~ {run.window_end}")
 
-    sources = {
-        "aihot": lambda: aihot.fetch_daily(run.run_date),
-        "chinanews_domestic": lambda: chinanews.fetch_hot_ranked("domestic", run.window_start, run.window_end,
-                                                               cancel_check=lambda: check_cancel(cancel_token)),
-        "chinanews_international": lambda: chinanews.fetch_hot_ranked("international", run.window_start, run.window_end,
-                                                                    cancel_check=lambda: check_cancel(cancel_token)),
+    notes: list[str] = []
+    fetch_gaps: dict[str, str] = {}
+    midnight_gaps = {
+        "domestic": "已换日，未取得该报告日的榜单",
+        "international": "已换日，未取得该报告日的榜单",
+        "ai": "已换日，未取得该报告日的 AIHOT 日报",
     }
+    ranking_options = {"report_day_is_current": report_day_is_current} if report_day_is_current else {}
+    if allow_network:
+        sources = {
+            "aihot": lambda: aihot.fetch_daily(run.run_date),
+            "chinanews_domestic": lambda: chinanews.fetch_hot_ranked("domestic", run.window_start, run.window_end,
+                                                                   cancel_check=lambda: check_cancel(cancel_token),
+                                                                   **ranking_options),
+            "chinanews_international": lambda: chinanews.fetch_hot_ranked("international", run.window_start, run.window_end,
+                                                                        cancel_check=lambda: check_cancel(cancel_token),
+                                                                        **ranking_options),
+        }
+    else:
+        sources = {}
+        fetch_gaps.update(midnight_gaps)
+        notes.append("已换日，仅沿用原报告日已取得的材料，不重新获取外部资讯")
 
     candidates: list[NewsCandidate] = []
     failures: dict[str, str] = {}
-    notes: list[str] = []
     per_source = {name: 0 for name in sources}
     for name, fn in sources.items():
         check_cancel(cancel_token)  # 安全检查点：用户停止则不再启动后续来源
+        category = "ai" if name == "aihot" else name.removeprefix("chinanews_")
+        if report_day_is_current is not None and not report_day_is_current():
+            fetch_gaps[category] = midnight_gaps[category]
+            continue
         try:
             got = fn()
             per_source[name] = len(got)
-            if any(i.raw.get("stale_rank") for i in got):
-                notes.append(f"{name} 使用前一天的最近可用榜单，文章仍按本期发布时间过滤")
             if not got:
                 notes.append(f"{name} 本期没有可用候选")
-            if any(i.raw.get("featured_page_failures") for i in got):
-                notes.append("中新网部分精选页面不可用")
-            if name == "chinanews" and any(not i.summary for i in got):
-                notes.append("中新网部分候选未取得正文摘录，仅保留标题与来源信息")
+            for warning in dict.fromkeys(
+                    w for item in got for w in (item.raw.get("daily_parse_warnings") or [])):
+                if warning not in notes:
+                    notes.append(warning)
             candidates.extend(got)
             log_run(mr, run_id, "collect", f"{name} 获取 {len(got)} 条", detail={"adapter": name})
         except GenerationCancelled:
             raise
         except FetchError as exc:
-            failures[name] = exc.reason
+            if exc.reason == midnight_gaps[category]:
+                fetch_gaps[category] = exc.reason
+            else:
+                failures[name] = exc.reason
             log_run(mr, run_id, "collect", f"{name} 获取失败：{exc.reason}", level="warning")
         except Exception as exc:  # 解析等未预期错误同样降级记录
             failures[name] = f"{type(exc).__name__}: {exc}"
@@ -234,8 +235,12 @@ def run_collect(mr: Session, run_id: int, cancel_token=None) -> dict:
              and c.category not in ("domestic", "international") and c.published_at is None]
     dropped = len(candidates) - len(windowed) - len(clues) - len(daily)
 
-    # 国内/国际同事件只保存单一代表，其他来源进元信息。
-    uniques, dup = _merge_candidates(windowed + daily + clues)
+    # V3 不对资讯去重：国内/国际保留榜单顺序，AI 保留日报展示顺序，独立条目分别保存。
+    domestic = sorted((c for c in windowed if c.category == "domestic"),
+                      key=lambda c: (c.raw.get("rank") or 10**9))
+    international = sorted((c for c in windowed if c.category == "international"),
+                           key=lambda c: (c.raw.get("rank") or 10**9))
+    ordered = domestic + international + daily + clues
     if daily:
         notes.append(f"AIHOT 当期日报成员 {len(daily)} 条按日报归属收录（日报窗口独立于原文发布时间）")
     if "aihot" in failures:
@@ -245,9 +250,9 @@ def run_collect(mr: Session, run_id: int, cancel_token=None) -> dict:
     for source in failures:
         notes.append(f"{source} 获取失败，本期覆盖可能不足")
     for category, title in (("domestic", "国内"), ("international", "国际")):
-        count = sum(i.category == category for i in uniques)
+        count = sum(i.category == category for i in ordered)
         if count < 10:
-            notes.append(f"{title}官方榜单去重候选仅 {count} 条，不用其他来源或重复事件凑数")
+            notes.append(f"{title}官方榜单候选仅 {count} 条，不用其他来源或重复条目补位")
 
     items = [
         NewsItem(
@@ -256,7 +261,7 @@ def run_collect(mr: Session, run_id: int, cancel_token=None) -> dict:
             content_hash=content_hash(c.title, c.source_url),
             dedupe_status="unique", raw_ref={**c.raw, "adapter": c.adapter},
         )
-        for c in uniques
+        for c in ordered
     ]
     # 同一来源新闻重新采集时继承用户星标，不参与模型筛选或清理。
     hashes = [item.content_hash for item in items]
@@ -279,12 +284,14 @@ def run_collect(mr: Session, run_id: int, cancel_token=None) -> dict:
         "in_window": len(windowed),
         "clue_only": len(clues),
         "out_of_window_dropped": dropped,
-        "duplicates_merged": dup,
+        "duplicates_merged": 0,
         "saved_unique": len(items),
         "ai_daily_members": sum(1 for i in items if (i.raw_ref or {}).get("daily_member")),
         "by_category": saved_category_counts(mr, run_id),
         "event_groups": len({i.event_group_id for i in items if i.event_group_id}),
         "source_failures": failures,
+        "fetch_gaps": fetch_gaps,
+        "crossed_midnight": bool(fetch_gaps),
     }
     errors = category_errors(summary)
     summary["category_errors"] = errors
@@ -295,8 +302,9 @@ def run_collect(mr: Session, run_id: int, cancel_token=None) -> dict:
                             data={"in_window": len(windowed), "saved": len(items),
                                   "by_category": summary["by_category"],
                                   "ai_daily_members": summary["ai_daily_members"],
-                                  "duplicates_merged": dup, "event_groups": summary["event_groups"],
-                                  "source_failures": failures, "category_errors": errors, "per_source": per_source,
+                                  "duplicates_merged": 0, "event_groups": summary["event_groups"],
+                                  "source_failures": failures, "fetch_gaps": fetch_gaps,
+                                  "category_errors": errors, "per_source": per_source,
                                   "coverage_notes": notes,
                                   "raw_by_category": summary["raw_by_category"],
                                   "windowed_by_category": summary["windowed_by_category"]})

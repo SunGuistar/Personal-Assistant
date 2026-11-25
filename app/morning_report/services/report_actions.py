@@ -4,9 +4,9 @@ from types import SimpleNamespace
 from sqlalchemy import func, select
 
 from ...exceptions import DomainError, NotFoundError
-from ..models import ReportVersion, RunRecord
+from ..models import ReportVersion
 from .cancel import check_cancel
-from .progress import ProgressTracker, STAGE_DEFS
+from .progress import ProgressTracker, STAGE_DEFS, start_run
 
 
 def latest_per_day(mr):
@@ -44,16 +44,13 @@ def assembly_state(mr, source):
 
 def run_reassemble(mr, run_id, source_id, *, mr_session_factory, cancel_token=None):
     from ..graph.workflow import node_editor, node_publish
-    from .progress import _now
     check_cancel(cancel_token)
     source = mr.get(ReportVersion, source_id)
     if source is None or source.status != "published":
         raise NotFoundError("待组装的晨报不存在")
     state = assembly_state(mr, source)
     state.update(run_id=run_id, generation_mode="reassemble")
-    run = mr.get(RunRecord, run_id)
-    run.status, run.started_at = "running", _now()
-    mr.commit()
+    start_run(mr, run_id)
     tracker = ProgressTracker(mr_session_factory, run_id)
     for stage in STAGE_DEFS:
         if stage["stage"] in ("editor", "publish"):
@@ -62,8 +59,4 @@ def run_reassemble(mr, run_id, source_id, *, mr_session_factory, cancel_token=No
     deps = SimpleNamespace(cancel_token=cancel_token, progress=tracker, mr_session_factory=mr_session_factory)
     state.update(node_editor(state, deps))
     check_cancel(cancel_token)
-    result = node_publish(state, deps)
-    run.status, run.finished_at, run.snapshot_id = "success", _now(), source.snapshot_id
-    mr.commit()
-    tracker.stage_completed("publish", summary="重新组装已发布，不调用模型", data=result["publish"])
-    return {"status": "success", **result}
+    return node_publish(state, deps)

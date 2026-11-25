@@ -38,7 +38,8 @@ export function MorningNewsCard({ title, url, summary, topic, expanded = false, 
         <Star className="h-5 w-5" fill={news?.is_important ? "currentColor" : "none"} />
       </button>
       <p className="min-w-0 break-words text-[18px] leading-8">
-        {href ? <a href={href} target="_blank" rel="noopener noreferrer" className="text-blue-600 underline underline-offset-4">{title}</a> : title}
+        {href ? <a href={href} target="_blank" rel="noopener noreferrer" className="text-blue-600 underline underline-offset-4">{title}</a>
+          : <><span>{title}</span><span className="ml-2 text-sm text-neutral-500">暂无来源链接</span></>}
       </p>
       {topic && <span className={`mt-1 whitespace-nowrap rounded-full px-2 py-0.5 text-xs font-medium ${topicColors[topic] ?? "bg-neutral-100 text-neutral-700 dark:bg-neutral-800 dark:text-neutral-200"}`}>{topic}</span>}
     </div>

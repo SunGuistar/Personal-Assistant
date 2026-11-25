@@ -257,6 +257,41 @@ def test_interrupt_stale_stages(fclient):
         assert progress_mod.interrupt_stale_stages(mr) == 0
 
 
+@pytest.mark.parametrize("published_status", ["success", "degraded"])
+def test_restart_reconciles_runs_against_published_versions(fclient, published_status):
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+    from app.morning_report.models import ReportVersion
+
+    published_id = _run(fclient)
+    interrupted_ids = [_run(fclient, status) for status in ("pending", "running", "stopping")]
+    sections = {"advice": {"status": "failed"}} if published_status == "degraded" else {}
+    with fclient.app.state.mr_session_factory() as mr:
+        mr.add(ReportVersion(run_id=published_id, report_date="2026-11-11",
+                             status="published", sections=sections, content_md="已发布的原文"))
+        mr.commit()
+        ProgressTracker(mr, published_id).stage_started("publish")
+        ProgressTracker(mr, interrupted_ids[-1]).stage_started("editor")
+
+    with TestClient(create_app(fclient.app.state.settings, defer_modules=False)) as restarted:
+        published = restarted.get(f"/api/morning/progress?run_id={published_id}").json()
+        assert published["run"]["status"] == published_status
+        assert published["run"]["version_id"] == restarted.get("/api/morning/report").json()["id"]
+        assert published["stages"][-1]["status"] == "success"
+        assert restarted.get("/api/morning/report").json()["content_md"] == "已发布的原文"
+
+        for run_id in interrupted_ids:
+            progress = restarted.get(f"/api/morning/progress?run_id={run_id}").json()
+            assert progress["run"]["status"] == "interrupted"
+            assert progress["run"]["finished_at"] and "重启" in progress["run"]["error"]
+            assert progress["run"]["version_id"] is None and not progress["active"]
+            assert restarted.post(f"/api/morning/runs/{run_id}/stop").json()["status"] == "interrupted"
+        editor = next(stage for stage in progress["stages"] if stage["stage"] == "editor")
+        assert editor["status"] == "interrupted"
+        assert not restarted.get("/api/morning/progress/active?report_date=2026-11-11").json()["active"]
+
+
 def test_run_generate_writes_stage_flow(fclient):
     """端到端（假 LLM）：验证完整阶段流转与并行子代理状态。"""
     from app.morning_report.config import MRSettings

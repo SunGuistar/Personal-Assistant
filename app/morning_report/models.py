@@ -38,6 +38,7 @@ class RunRecord(MRBase):
     error = Column(Text)
     stop_reason = Column(String(64))  # 用户主动停止等（迁移 v3 追加）
     stopped_at = Column(String(32))
+    client_request_id = Column(String(128), unique=True, index=True)  # 同一次提交的重试标识（迁移 v6）
     created_at = Column(String(32), default=_ts)
 
 

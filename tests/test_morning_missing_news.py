@@ -48,7 +48,7 @@ def test_missing_news_publishes_personal_report_with_specific_errors(fclient, mo
     with sf() as mr:
         report = mr.execute(select(ReportVersion).where(ReportVersion.run_id == rid)).scalar_one()
         ai = report.content_md.split("### AI", 1)[1].split("## 三、", 1)[0]
-        assert reason in ai and "AIHOT获取失败" in ai
+        assert reason in ai and "AIHOT：" in ai
         assert "## 三、我的昨日" in report.content_md and "## 四、今日建议" in report.content_md
         if all_missing:
             assert "中新网国内获取失败：HTTP 503" in report.content_md

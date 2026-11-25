@@ -80,12 +80,26 @@ def _v5_news_favorite_settings(engine) -> None:
     NewsFavoriteSetting.__table__.create(engine, checkfirst=True)
 
 
+def _v6_run_client_request_id(engine) -> None:
+    from sqlalchemy import inspect
+
+    cols = {c["name"] for c in inspect(engine).get_columns("run_records")}
+    with engine.begin() as conn:
+        if "client_request_id" not in cols:
+            conn.execute(text("ALTER TABLE run_records ADD COLUMN client_request_id VARCHAR(128)"))
+        conn.execute(text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ix_run_records_client_request_id "
+            "ON run_records (client_request_id)"
+        ))
+
+
 MIGRATIONS: list[tuple[int, str, object]] = [
     (1, "init_core_tables", _v1_init),
     (2, "run_stages", _v2_run_stages),
     (3, "stop_fields", _v3_stop_fields),
     (4, "news_importance", _v4_news_importance),
     (5, "news_favorite_settings", _v5_news_favorite_settings),
+    (6, "run_client_request_id", _v6_run_client_request_id),
 ]
 
 
