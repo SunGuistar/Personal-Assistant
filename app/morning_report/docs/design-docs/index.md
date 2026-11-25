@@ -7,3 +7,4 @@
 - [T06 从只读个人记录生成今日建议](personal-advice.md)
 - [T07 冻结本轮输入并增量读取变更](personal-freeze.md)
 - [T08 选择档位并逐条查看评估与修正结果](evaluation-tiers.md)
+- [T09 用资讯标题和公开社区资料补充建议依据](community-research.md)

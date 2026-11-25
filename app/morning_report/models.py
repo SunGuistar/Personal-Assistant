@@ -229,6 +229,23 @@ class PersonalContextCache(MRBase):
     created_at = Column(String(32), default=_ts)
 
 
+class CommunitySearchCache(MRBase):
+    """同日社区检索结果；按主题保存，ok 可复用，空/失败下次重试（迁移 v9）。"""
+
+    __tablename__ = "community_search_cache"
+    __table_args__ = (UniqueConstraint("report_date", "topic",
+                                       name="uq_community_search_cache_day_topic"),)
+
+    id = Column(Integer, primary_key=True)
+    report_date = Column(String(10), nullable=False, index=True)
+    topic = Column(String(80), nullable=False)
+    status = Column(String(8), nullable=False)  # ok/empty/failed
+    reason = Column(Text)
+    results = Column(JSON, nullable=False, default=list)
+    queried_at = Column(String(32))
+    created_at = Column(String(32), default=_ts)
+
+
 class RunStage(MRBase):
     """阶段进度状态（驱动前端进度面板；技术日志仍在 run_logs）。
 

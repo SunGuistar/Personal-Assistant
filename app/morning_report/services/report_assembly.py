@@ -1,5 +1,15 @@
 """个人回顾和建议的确定性排版，不调用模型、不新增分析结论。"""
 import re
+from urllib.parse import urlsplit
+
+
+def _http_url(value) -> str:
+    text = str(value or "").strip()
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return ""
+    return text if parts.scheme in ("http", "https") and parts.hostname else ""
 
 
 def _text(value):
@@ -167,6 +177,13 @@ def advice_section(advice: dict) -> str:
                 detail = "，".join(str(value) for value in (record.get("status"), record.get("time")) if value)
                 lines.append("   - 依据记录：" + str(record.get("source_id") or "")
                              + "「" + title + "」" + (f"（{detail}）" if detail else ""))
+            for ref in item.get("community") or []:
+                url = _http_url(ref.get("url"))
+                title = _title(ref.get("title")) or "社区资料"
+                lines.append("   - 社区参考：" + (f"[{title}]({url})" if url else f"{title}（暂无来源链接）"))
+    community = advice.get("community") or {}
+    if community.get("status") in ("empty", "failed", "partial") and community.get("reason"):
+        lines.append("\n社区检索：" + _text(community["reason"]))
     if advice.get("note"):
         lines.append("\n说明：" + _text(advice["note"]))
     return "\n".join(lines)

@@ -234,6 +234,16 @@ def _decision_context(state):
             "window_start": state["window_start"], "window_end": state["window_end"]}
 
 
+def _advice_context(state):
+    """建议可见的冻结输入：个人记录、冲突、已采集标题与已检索社区资料。"""
+
+    context = _decision_context(state)
+    context["news_titles"] = [n.get("title") for n in (state.get("news") or [])][:20]
+    context["ai_news_titles"] = [n.get("title") for n in (state.get("ai_daily") or [])][:10]
+    context["community"] = state.get("community") or {}
+    return context
+
+
 def _evidence(state, deps, stage):
     from ..services.decision_tools import evidence_records
     records = evidence_records(state.get("personal", {}))
@@ -348,12 +358,14 @@ def _advice_reason_kind(personal: dict, *, failed: bool, rejected: int) -> str |
     return "insufficient_evidence"
 
 
-def _validate_advices(raw_advices, records: dict) -> tuple[list[dict], int]:
-    """校验候选建议：去向、优先级、个人依据、证据与完成状态；最多保留三条。"""
+def _validate_advices(raw_advices, records: dict,
+                      community_items: list[dict] | None = None) -> tuple[list[dict], int]:
+    """校验候选建议：去向、优先级、个人依据、证据、社区引用与完成状态；最多保留三条。"""
 
     if not isinstance(raw_advices, list):
         return [], 1
     personal_ids = {key for key in records if key.startswith(PERSONAL_PREFIXES)}
+    community_index = {item.get("id"): item for item in (community_items or [])}
     kept, rejected, seen = [], 0, set()
     for order, item in enumerate(raw_advices):
         if not isinstance(item, dict):
@@ -361,6 +373,7 @@ def _validate_advices(raw_advices, records: dict) -> tuple[list[dict], int]:
             continue
         refs = item.get("personal_refs") or []
         evidence_ids = item.get("evidence_ids") or []
+        community_refs = item.get("community_refs") or []
         valid = (
             isinstance(item.get("content"), str) and item["content"].strip()
             and isinstance(item.get("basis"), str) and item["basis"].strip()
@@ -371,6 +384,8 @@ def _validate_advices(raw_advices, records: dict) -> tuple[list[dict], int]:
             and all(ref in personal_ids for ref in refs)
             and isinstance(evidence_ids, list) and evidence_ids
             and all(ref in records for ref in evidence_ids)
+            and isinstance(community_refs, list)
+            and all(ref in community_index for ref in community_refs)
         )
         if not valid:
             rejected += 1
@@ -387,6 +402,7 @@ def _validate_advices(raw_advices, records: dict) -> tuple[list[dict], int]:
         item["expected_value"] = item.get("expected_value") if item.get("value_basis") else None
         item["destination_label"] = ADVICE_DESTINATIONS[item["destination"]]
         item["evidence"] = _advice_evidence(records, evidence_ids)
+        item["community"] = [dict(community_index[ref]) for ref in community_refs]
         item["_order"] = order
         kept.append(item)
     kept.sort(key=lambda item: (ADVICE_PRIORITY_ORDER[item["priority"]], item["_order"]))
@@ -401,15 +417,16 @@ def node_advice(state: MRState, deps: WorkflowDeps) -> dict:
     deps.progress and deps.progress.stage_started("advice")
     try:
         content = deps.subagents.run("advice", prompts.ADVICE.format(
-            context=json.dumps(_decision_context(state), ensure_ascii=False)), tools=_agent_tools(deps, "advice"))
+            context=json.dumps(_advice_context(state), ensure_ascii=False)), tools=_agent_tools(deps, "advice"))
         data = _json_of(content)
         records = _evidence(state, deps, "advice")
         raw_advices = data.get("advices")
         if not isinstance(raw_advices, list):
             raise ValueError("invalid advice schema")
-        kept, rejected = _validate_advices(raw_advices, records)
+        community = state.get("community") or {}
+        kept, rejected = _validate_advices(raw_advices, records, community.get("results") or [])
         result = {"status": "ok", "advices": kept, "note": str(data.get("note") or ""),
-                  "rejected_count": rejected, "reason_kind": None}
+                  "rejected_count": rejected, "reason_kind": None, "community": community}
         if not kept:
             result["reason_kind"] = _advice_reason_kind(
                 state.get("personal", {}), failed=False, rejected=rejected)
@@ -427,6 +444,8 @@ def node_advice(state: MRState, deps: WorkflowDeps) -> dict:
         reason=result.get("error", ""),
         data={"advice_count": len(result["advices"]), "rejected_count": result.get("rejected_count", 0),
               "reason_kind": result.get("reason_kind"),
+              "community_status": (state.get("community") or {}).get("status"),
+              "community_refs": sum(len(item.get("community") or []) for item in result["advices"]),
               "tool_calls": getattr(deps.subagents, "last_tool_calls", {}).get("advice", 0)})
     return {"advice_result": result}
 
@@ -451,16 +470,18 @@ def _evaluation_verdicts(value: dict, count: int) -> list[dict]:
 
 def _evaluation_payload(state: MRState, advices: list[dict]) -> dict:
     context = _decision_context(state)
+    community = state.get("community") or {}
     return {
         "personal": context["personal"],
         "conflicts": context["conflicts"],
         "news_titles": [n.get("title") for n in (state.get("news") or [])][:20]
         + [n.get("title") for n in (state.get("ai_daily") or [])][:10],
+        "community": community,
         "advices": [{
             "index": index, "content": item.get("content"),
             "destination": item.get("destination"), "basis": item.get("basis"),
             "next_step": item.get("next_step"), "priority": item.get("priority"),
-            "evidence": item.get("evidence"),
+            "evidence": item.get("evidence"), "community": item.get("community") or [],
         } for index, item in enumerate(advices)],
     }
 
@@ -471,14 +492,21 @@ def _evaluate_once(deps: WorkflowDeps, state: MRState, advices: list[dict]) -> l
     return _evaluation_verdicts(_json_of(content), len(advices))
 
 
-def _correct_advices(deps: WorkflowDeps, state: MRState, records: dict,
-                     advices: list[dict], fact_errors: list[tuple[int, str]]) -> list[dict] | None:
+def _correction_payload(state: MRState, advices: list[dict]) -> dict:
     payload = _evaluation_payload(state, advices)
     payload["candidates"] = payload.pop("advices")
+    return payload
+
+
+def _correct_advices(deps: WorkflowDeps, state: MRState, records: dict,
+                     advices: list[dict], fact_errors: list[tuple[int, str]]) -> list[dict] | None:
+    payload = _correction_payload(state, advices)
     payload["fact_errors"] = [{"index": index, "reason": reason} for index, reason in fact_errors]
     content = deps.subagents.run("correction", prompts.CORRECTION.format(
         context=json.dumps(payload, ensure_ascii=False)), tools=[])
-    corrected, rejected = _validate_advices(_json_of(content).get("advices"), records)
+    community = state.get("community") or {}
+    corrected, rejected = _validate_advices(_json_of(content).get("advices"), records,
+                                            community.get("results") or [])
     if rejected or len(corrected) != len(advices):
         return None
     return corrected

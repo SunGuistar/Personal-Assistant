@@ -110,7 +110,7 @@ def test_history_tools_removed_and_personal_lookup_stays_in_snapshot(fclient):
     assert [t.name for t in make_tools({}, 'advice')] == ['search_personal_records', 'search_task_status']
 
 
-def test_full_personal_enters_agents_but_news_is_excluded(fclient):
+def test_full_personal_enters_agents_but_news_body_is_excluded(fclient):
     import asyncio
     from tests.test_morning_stage4_graph import TraceSubagents, _initial, _run_graph
     prompts = {}
@@ -123,8 +123,11 @@ def test_full_personal_enters_agents_but_news_is_excluded(fclient):
     asyncio.run(_run_graph(fclient, _deps(fclient, subagents=Capture()), initial))
     for prompt in prompts.values():
         assert '待办证据XYZ' in prompt and 'daily_pending' in prompt
+        # 只允许公开标题进入建议，不传摘要、链接或原始新闻结构。
         assert 'news_items:1' not in prompt and '部署稳增长' not in prompt and 'https://example.com/d1' not in prompt
-        assert 'ai_daily' not in prompt and 'LangGraph 0.6 发布' not in prompt
+        assert 'ai_daily' not in prompt
+    assert 'LangGraph 0.6 发布' in prompts['advice'] and 'LangGraph 0.6 发布' not in prompts['goal_analysis']
+    assert 'ai_daily' not in prompts['goal_analysis']
     assert 'goal_analysis' in prompts['advice']
 
 

@@ -366,10 +366,22 @@ def run_generate(mr: Session, run_id: int, settings: MRSettings,
         subagents.configure_context(personal_ctx, tracker, cancel_token)
         log_run(mr, run_id, "generate", f"分析 Subagent 模型: {settings.dashscope_model}；主编程序组装，不调用模型")
 
+    from . import community_research
+    community = community_research.prepare(
+        mr, run.run_date, personal_ctx,
+        [item.get("title") for item in news] + [item.get("title") for item in ai_daily],
+        settings, cancel_token)
+    log_run(mr, run_id, "advice", f"社区检索：{community['status']}",
+            detail={"status": community["status"],
+                    "topics": [entry["topic"] for entry in community["topics"]],
+                    "reused_topics": community["reused_topics"],
+                    "queried_topics": community["queried_topics"]})
+
     initial = {
         "run_id": run_id, "snapshot_id": snapshot_id, "report_date": run.run_date, "generation_mode": mode,
         "window_start": window_start, "window_end": window_end,
         "evaluation_tier": run.evaluation_tier or "light",
+        "community": community,
         "news": news, "clues": clues, "ai_daily": ai_daily,
         "coverage_notes": coverage_notes, "news_errors": news_errors,
         "personal": personal_ctx,

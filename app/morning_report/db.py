@@ -111,6 +111,12 @@ def _v8_run_evaluation_tier(engine) -> None:
             conn.execute(text("ALTER TABLE run_records ADD COLUMN evaluation_tier VARCHAR(8)"))
 
 
+def _v9_community_search_cache(engine) -> None:
+    from .models import CommunitySearchCache
+
+    CommunitySearchCache.__table__.create(engine, checkfirst=True)
+
+
 MIGRATIONS: list[tuple[int, str, object]] = [
     (1, "init_core_tables", _v1_init),
     (2, "run_stages", _v2_run_stages),
@@ -120,6 +126,7 @@ MIGRATIONS: list[tuple[int, str, object]] = [
     (6, "run_client_request_id", _v6_run_client_request_id),
     (7, "personal_context_cache", _v7_personal_context_cache),
     (8, "run_evaluation_tier", _v8_run_evaluation_tier),
+    (9, "community_search_cache", _v9_community_search_cache),
 ]
 
 

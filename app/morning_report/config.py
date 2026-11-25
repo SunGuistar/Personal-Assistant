@@ -53,6 +53,10 @@ class MRSettings(BaseSettings):
     # 阶段"较长时间未更新"提醒阈值（秒，仅提示不判失败）
     progress_stall_seconds: int = 150
 
+    # 公开社区检索（T09）：通用网页搜索，不预设站点清单
+    community_search_url: str = "https://html.duckduckgo.com/html/"
+    community_search_limit: int = 5
+
     collections: MRCollections = MRCollections()
 
 
