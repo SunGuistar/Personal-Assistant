@@ -1,4 +1,4 @@
-"""模块状态与健康：DB 迁移状态、当日运行、窗口内新闻计数、hub 只读上下文预览。"""
+"""模块状态与健康：DB 迁移状态、当日运行、窗口内新闻计数。"""
 
 from __future__ import annotations
 
@@ -10,9 +10,8 @@ from sqlalchemy.orm import Session
 
 from ..models import NewsItem, RunRecord
 from ..db import current_version
-from ..schemas import PersonalContextOut, RunOut, StatusOut
-from ..services import hub_readonly
-from .deps import get_hub_session, get_mr_session
+from ..schemas import RunOut, StatusOut
+from .deps import get_mr_session
 
 router = APIRouter()
 
@@ -62,14 +61,3 @@ def list_runs(
         select(RunRecord).order_by(RunRecord.id.desc()).limit(min(limit, 100))
     ).scalars().all()
     return [RunOut.model_validate(r, from_attributes=True) for r in rows]
-
-
-@router.get("/personal_context", response_model=PersonalContextOut)
-def personal_context(
-    report_date: str | None = None,
-    hub: Session = Depends(get_hub_session),
-) -> PersonalContextOut:
-    date = report_date or _today_cst()
-    start, end = hub_readonly.window_for(date)
-    ctx = hub_readonly.load_personal_context(hub, start, end)
-    return PersonalContextOut(**ctx.__dict__)

@@ -32,10 +32,32 @@ export function PersonalReportSection({ text, kind }: { text: string; kind: "yes
     else intro.push(line);
   }
   const bodyClass = "text-[#c7c7c7] [&_p]:text-[18px] [&_li]:text-[18px] [&_p]:leading-8 [&_li]:leading-8 [&_a]:text-[#c7c7c7]";
-  const items = (kind === "advice" ? entries.slice(0, 1) : entries).map((entry, index) => <li key={index} className="my-4 pl-1 marker:text-[20px] marker:font-bold">
-    <h3 className={`${kind === "yesterday" ? "text-[18px]" : "text-[20px]"} font-bold leading-8`}>{entry.title}</h3>
-    {kind !== "advice" && entry.body.some((line) => line.trim()) && <SafeMarkdown text={entry.body.join("\n")} className={`${bodyClass} mt-1`} />}
-  </li>);
+  const items = entries.map((entry, index) => {
+    const combined = [entry.title, ...entry.body].join(" ");
+    const destination = kind === "advice" ? /（去向：([^）]+)）/.exec(combined) : null;
+    const title = entry.title.replace(/（去向：[^）]+）/, "").trim();
+    const body = entry.body
+      .map((line) => line.replace(/（去向：[^）]+）/, "").trim())
+      .filter((line) => line.length > 0);
+    return <li key={index} className="my-4 pl-1 marker:text-[20px] marker:font-bold">
+      <h3 className={`${kind === "yesterday" ? "text-[18px]" : "text-[20px]"} font-bold leading-8`}>
+        {title}
+        {destination && (
+          <span data-advice-destination className="ml-2 rounded bg-neutral-200 px-2 py-0.5 text-[14px] font-normal text-neutral-700 dark:bg-neutral-700 dark:text-neutral-200">
+            {destination[1]}
+          </span>
+        )}
+      </h3>
+      {body.length > 0 && (kind === "advice" ? (
+        <details className="mt-2 rounded border border-neutral-300 px-3 py-2 dark:border-neutral-600">
+          <summary className="cursor-pointer text-[16px]">展开依据</summary>
+          <SafeMarkdown text={body.join("\n")} className={`${bodyClass} mt-2`} />
+        </details>
+      ) : (
+        <SafeMarkdown text={body.join("\n")} className={`${bodyClass} mt-1`} />
+      ))}
+    </li>;
+  });
   return <div data-personal-section={kind}>
     {(kind !== "advice" || !entries.length) && intro.some((line) => line.trim()) && <SafeMarkdown text={intro.join("\n")} className={bodyClass} />}
     {kind === "advice" ? <ol className="list-decimal pl-6" data-advice-list>{items}</ol>

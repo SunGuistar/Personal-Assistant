@@ -49,7 +49,8 @@ def test_missing_news_publishes_personal_report_with_specific_errors(fclient, mo
         report = mr.execute(select(ReportVersion).where(ReportVersion.run_id == rid)).scalar_one()
         ai = report.content_md.split("### AI", 1)[1].split("## 三、", 1)[0]
         assert reason in ai and "AIHOT：" in ai
-        assert "## 三、我的昨日" in report.content_md and "## 四、今日建议" in report.content_md
+        assert "## 三、今日建议" in report.content_md and "## 四、信息说明" in report.content_md
+        assert "我的昨日" not in report.content_md
         if all_missing:
             assert "中新网国内获取失败：HTTP 503" in report.content_md
             assert "中新网国际获取失败：HTTP 503" in report.content_md
@@ -57,4 +58,4 @@ def test_missing_news_publishes_personal_report_with_specific_errors(fclient, mo
         assert stages["collect"].status == "warning" and stages["info_analysis"].status == "warning"
         assert stages["publish"].status == "success"
         snap = progress.snapshot(mr, rid)
-        assert snap["done_count"] == snap["total_count"] == 8
+        assert snap["done_count"] == snap["total_count"] == 9

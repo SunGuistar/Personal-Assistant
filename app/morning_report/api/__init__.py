@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException
 
-from .deps import get_mr_session, get_mr_settings, get_hub_session
+from .deps import get_mr_session, get_mr_settings
 from .logs import router as logs_router
 from .news import router as news_router
 from .progress import router as progress_router
@@ -29,4 +29,9 @@ def retired_generation_endpoint() -> None:
     raise HTTPException(status_code=404)
 
 
-__all__ = ["morning_router", "get_mr_session", "get_mr_settings", "get_hub_session"]
+@morning_router.get("/personal_context", include_in_schema=False)
+def retired_personal_context() -> None:
+    raise HTTPException(status_code=404)
+
+
+__all__ = ["morning_router", "get_mr_session", "get_mr_settings"]

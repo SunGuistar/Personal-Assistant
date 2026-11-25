@@ -32,7 +32,8 @@ def test_overview_has_first_news_and_all_tips_with_source_summaries():
         assert title in overview and summary in overview and f"【{kind}】" in overview
     assert "不进速览" not in overview and "本期关注" not in overview
     assert captured == []  # 程序组装不调用主编模型
-    assert "## 三、我的昨日" in draft and "## 四、今日建议" in draft
+    assert "## 三、今日建议" in draft and "## 四、信息说明" in draft
+    assert "我的昨日" not in draft
 
 
 def test_overview_missing_sources_and_injection_fallback():

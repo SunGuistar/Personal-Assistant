@@ -38,14 +38,14 @@ def test_reassemble_reuses_saved_results_and_records_zero_tokens(fclient, monkey
         output = mr.get(ReportVersion, result["publish"]["version_id"])
         assert source.content_md == "旧排版" and output.version_no == 2
         assert output.generation_mode == "reassemble" and output.snapshot_id == source.snapshot_id
-        assert "原有成果" in output.content_md and "原有总结。" in output.content_md
         assert "原有建议" in output.content_md and "原始缺失原因" in output.content_md
+        assert "## 三、今日建议" in output.content_md and "我的昨日" not in output.content_md
         assert output.sections["yesterday_content"] == source.sections["yesterday_content"]
         assert output.sections["goal"] == source.sections["goal"]
         assert not mr.execute(select(TokenUsage).where(TokenUsage.run_id == run_id)).scalars().all()
         stages = {row.stage: row.status for row in mr.execute(select(RunStage).where(RunStage.run_id == run_id)).scalars()}
         assert stages["editor"] == stages["publish"] == "success"
-        assert all(stages[key] == "skipped" for key in ("collect", "snapshot", "info_analysis", "personal_analysis", "goal_analysis", "advice"))
+        assert all(stages[key] == "skipped" for key in ("collect", "snapshot", "info_analysis", "personal_analysis", "goal_analysis", "advice", "evaluation"))
     history = fclient.get("/api/morning/history").json()["items"]
     assert len(history) == 1 and history[0]["version_no"] == 2
 

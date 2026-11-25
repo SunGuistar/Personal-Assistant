@@ -156,7 +156,8 @@ def test_duplicate_completed_and_invented_estimates_filtered(fclient):
     from app.morning_report.graph.workflow import node_advice
     state = _initial()
     state['personal']['daily_pending'] = [{'source_id': 'daily_tasks:2', 'title': '未完成任务', 'done': False}]
-    row = {'content': '推进已有任务', 'basis': '真实未完成任务', 'priority': '今日优先', 'personal_refs': ['daily_tasks:2'],
+    row = {'content': '推进已有任务', 'basis': '真实未完成任务', 'priority': '今日优先',
+           'destination': 'daily_plan', 'personal_refs': ['daily_tasks:2'],
            'evidence_ids': ['daily_tasks:2'], 'next_step': '确认下一步方案', 'estimated_time': '10分钟', 'expected_value': '收益一万元'}
     class Agent:
         def run(self, name, prompt, tools):
@@ -166,23 +167,28 @@ def test_duplicate_completed_and_invented_estimates_filtered(fclient):
     assert result['advices'][0]['estimated_time'] is None and result['advices'][0]['expected_value'] is None
 
 
-def test_advice_selects_at_most_one_valid_action(fclient):
+def test_advice_keeps_up_to_three_prioritized_actions(fclient):
     from tests.test_morning_stage4_graph import _initial
     from app.morning_report.graph.workflow import node_advice
     from app.morning_report.graph import prompts
     state = _initial()
     state['personal']['daily_pending'] = [{'source_id': 'daily_tasks:2', 'title': '未完成任务', 'done': False}]
-    row = {'content': '推进已有任务', 'basis': '真实未完成任务', 'priority': '今日优先',
-           'personal_refs': ['daily_tasks:2'], 'evidence_ids': ['daily_tasks:2'], 'next_step': '确认方案'}
+    base = {'basis': '真实未完成任务', 'priority': '今日优先', 'destination': 'daily_plan',
+            'personal_refs': ['daily_tasks:2'], 'evidence_ids': ['daily_tasks:2']}
+    rows = [{**base, 'content': '行动一', 'next_step': '步骤一'},
+            {**base, 'content': '行动二', 'next_step': '步骤二'},
+            {**base, 'content': '行动三', 'priority': '近期推进', 'next_step': '步骤三'},
+            {**base, 'content': '行动四', 'priority': '长期关注', 'next_step': '步骤四'}]
     class Agent:
         def run(self, name, prompt, tools):
-            assert '最多一个元素' in prompt
-            return json.dumps({'advices': [row, {**row, 'content': '另一项行动', 'next_step': '查看资料'}]})
+            assert '最多三个元素' in prompt
+            return json.dumps({'advices': rows})
     result = node_advice(state, _deps(fclient, subagents=Agent()))['advice_result']
-    assert result['status'] == 'ok' and len(result['advices']) == 1
-    assert result['advices'][0]['content'] == '推进已有任务'
+    assert result['status'] == 'ok' and len(result['advices']) == 3
+    assert [item['content'] for item in result['advices']] == ['行动一', '行动二', '行动三']
+    assert {item['destination'] for item in result['advices']} == {'daily_plan'}
     assert result['rejected_count'] == 1
-    assert '最多输出 1 条' in prompts.ADVICE_SYSTEM
+    assert '最多三个元素' in prompts.ADVICE and '只选择一个去向' in prompts.ADVICE_SYSTEM
 
 
 def test_publish_does_not_write_evaluation_even_for_legacy_state(fclient):

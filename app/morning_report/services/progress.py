@@ -32,6 +32,7 @@ STAGE_DEFS: list[dict] = [
     {"stage": "personal_analysis", "title": "个人数据准备", "group": None},
     {"stage": "goal_analysis", "title": "目标分析 Subagent", "group": None},
     {"stage": "advice", "title": "建议 Subagent", "group": None},
+    {"stage": "evaluation", "title": "建议评估", "group": None},
     {"stage": "editor", "title": "正文组装", "group": None},
     {"stage": "publish", "title": "发布归档", "group": None},
 ]

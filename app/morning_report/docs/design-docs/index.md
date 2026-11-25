@@ -4,3 +4,4 @@
 - [T03 断线重试与返回页面时找回任务](request-retry-recovery.md)
 - [T04 阅读当期官方资讯及来源缺口](news-reading.md)
 - [T05 重新生成只补查缺失资讯](news-incremental-reuse.md)
+- [T06 从只读个人记录生成今日建议](personal-advice.md)

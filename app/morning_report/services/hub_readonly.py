@@ -162,6 +162,7 @@ def load_readonly_context(path, window_start, window_end):
         "today_pending": [r for r in pending if r.get("task_date") == today],
         "longterm_highlight": [r for r in plans if r.get("is_important") and r.get("status") != "completed"],
         "longterm_active": [r for r in plans if r.get("status") == "in_progress" and not r.get("is_important")],
+        "longterm_on_hold": [r for r in plans if r.get("status") == "on_hold"],
         "important_infos": records["important_infos"], "memos": records["memos"],
         "books": records["books"], "book_notes": records["book_notes"],
         "history_tasks": sorted([r for r in tasks if r.get("task_date", "") <= today],

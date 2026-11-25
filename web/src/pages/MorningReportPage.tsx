@@ -78,7 +78,7 @@ export function MorningReportPage() {
             onSubmitted={(id) => {
               setActive({ run: { id, run_date: "", kind: "generate", status: "pending",
                 error: null, started_at: null, finished_at: null }, active: true,
-                stages: [], recent: [], done_count: 0, total_count: 8,
+                stages: [], recent: [], done_count: 0, total_count: 9,
                 seq: 0, server_now: new Date().toISOString(), stall_seconds: 150 });
               // 立即切换到新任务并置活动态（不等 5s 轮询，按钮即刻互斥）
               fetchProgress(id)
@@ -263,7 +263,8 @@ const STAGE_PURPOSE: Record<string, string> = {
   personal_analysis: "准备只读个人数据与数量检查，缺失记录不等于没有进展",
   goal_analysis: "仅根据昨日活动、长期计划及个人记录识别目标进展，不接收新闻（Subagent）",
   advice: "仅根据个人数据与目标分析形成 0–3 条行动建议，不接收新闻（后置）",
-  editor: "仅用程序将来源新闻、个人记录和分析结果组装为五部分正文，不调用模型",
+  evaluation: "轻档单次整组评估候选建议，逐条核对事实、依据与去向；不执行动作",
+  editor: "仅用程序将来源新闻、建议与依据快照组装为正文，不调用模型",
   publish: "保存报告版本，不更新向量索引",
 };
 

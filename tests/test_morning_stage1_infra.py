@@ -89,8 +89,11 @@ def test_hub_readonly_context_and_zero_write(fclient):
 
     before = _hub_bytes(fclient)
     res = fclient.get("/api/morning/personal_context", params={"report_date": "2026-11-10"})
-    assert res.status_code == 200
-    body = res.json()
+    assert res.status_code == 404  # V3 退役旧个人上下文入口
+    from app.morning_report.services import hub_readonly
+    with fclient.app.state.session_factory() as hub:
+        ctx = hub_readonly.load_personal_context(hub, "2026-11-09T08:00:00", "2026-11-10T08:00:00")
+    body = ctx.__dict__
     assert body["window_start"] == "2026-11-09T08:00:00"
     assert body["window_end"] == "2026-11-10T08:00:00"
     assert any(p["title"] == "晨跑计划" for p in body["longterm_highlight"])
