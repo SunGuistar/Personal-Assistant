@@ -1,7 +1,7 @@
 """进度面板 API：完整快照、活动任务、SSE 增量推送（seq 去重）。
 
 - GET /progress?run_id=N        完整进度快照（含未开始阶段、服务器时间、卡住阈值）
-- GET /progress/active?report_date=…  当日活动/最近任务（页面加载与多标签页按钮互斥判定）
+- GET /progress/active?report_date=…  活动任务（任意报告日，跨午夜可发现）或当日最近任务（页面加载与多标签页按钮互斥判定）
 - GET /progress/stream?run_id=N&after_seq=M  SSE：seq 单调递增，前端按 seq 去重
 """
 
@@ -54,6 +54,8 @@ def get_progress(run_id: int, mr: Session = Depends(get_mr_session)) -> dict:
 
 @router.get("/active")
 def get_active(report_date: str | None = None, mr: Session = Depends(get_mr_session)) -> dict:
+    """活动任务优先于当日查询，保证跨午夜后页面仍能找回原任务。"""
+
     settings = get_mr_settings()
     date = report_date or datetime.now(CST).date().isoformat()
     run = progress_mod.active_run(mr, date)

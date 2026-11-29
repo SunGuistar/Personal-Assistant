@@ -2,14 +2,14 @@ import { useCallback, useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle, CheckCircle2, Circle, Clock, Loader2, MinusCircle, RefreshCw,
-  Star, XCircle,
+  XCircle,
 } from "lucide-react";
 
 import {
   fetchActiveProgress, fetchProgress, HistoryItem, ProgressSnapshot,
   stopRun,
-  Report, StageInfo,
-  useMorningHistory, useMorningReport, useRegenerate, useReassemble,
+  Report, StageInfo, EvaluationTier,
+  useMorningHistory, useMorningReport, useRegenerate,
 } from "../api/morning";
 import { MorningTokenUsage } from "../components/MorningTokenUsage";
 import { StarredMorningReport } from "../components/StarredMorningReport";
@@ -65,20 +65,21 @@ export function MorningReportPage() {
           <div>
             <h1 className="text-lg font-semibold text-neutral-900 dark:text-neutral-50">今日晨报</h1>
             <p className="text-xs text-neutral-500 dark:text-neutral-400">
-              {data
-                ? `${data.report_date} · 版本 v${data.version_no}${data.is_primary ? "（主报告）" : ""}`
-                : "还没有已生成的晨报"}
-              {taskActive ? " · 生成中…" : ""}
+              {data && `${data.report_date} · 版本 v${data.version_no}`}
+              {taskActive && (data ? " · 生成中…" : "生成中…")}
             </p>
           </div>
-          <RegenerateMenu
-            versionId={data?.id}
+          <GenerationActions
+            published={report.isSuccess ? data != null : undefined}
             running={taskActive}
             runId={runId}
+            runStatus={runStatus}
+            lockedTier={active?.run?.evaluation_tier}
+            onSnapshot={acceptSnapshot}
             onSubmitted={(id) => {
               setActive({ run: { id, run_date: "", kind: "generate", status: "pending",
                 error: null, started_at: null, finished_at: null }, active: true,
-                stages: [], recent: [], done_count: 0, total_count: 8,
+                stages: [], recent: [], done_count: 0, total_count: 9,
                 seq: 0, server_now: new Date().toISOString(), stall_seconds: 150 });
               // 立即切换到新任务并置活动态（不等 5s 轮询，按钮即刻互斥）
               fetchProgress(id)
@@ -137,29 +138,32 @@ export function MorningReportPage() {
   );
 }
 
-function RegenerateMenu({ running, runId, versionId, onSubmitted }: {
-  versionId?: number;
+function GenerationActions({ running, runId, runStatus, published, lockedTier, onSubmitted, onSnapshot }: {
+  published?: boolean;
   running: boolean; // 后端活动任务存在即禁用生成按钮（多标签页经 5s 轮询同步）
   runId: number | null;
+  runStatus?: string;
+  lockedTier?: string | null;
   onSubmitted: (runId: number) => void;
+  onSnapshot: (snapshot: ProgressSnapshot) => void;
 }) {
   const regenerate = useRegenerate();
-  const reassemble = useReassemble();
   const qc = useQueryClient();
   const [busy, setBusy] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [tier, setTier] = useState<EvaluationTier>("light");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   useEffect(() => {
     if (!running) setStopping(false); // 任务离开活动态后复位停止按钮
   }, [running]);
-  const run = async (mode: "generate" | "reassemble") => {
-    if (mode === "reassemble" && versionId == null) return;
+  useEffect(() => {
+    if (!running) setTier("light"); // 任务结束后恢复轻档
+  }, [running]);
+  const run = async () => {
     setBusy(true);
     setErrorMessage(null);
     try {
-      const res = mode === "reassemble"
-        ? await reassemble.mutateAsync(versionId!)
-        : await regenerate.mutateAsync({});
+      const res = await regenerate.mutateAsync({ evaluation_tier: tier });
       onSubmitted(res.run_id); // 立即切换，不等 /status 轮询
       setTimeout(() => qc.invalidateQueries({ queryKey: ["morning"] }), 8000);
     } catch (e) {
@@ -170,6 +174,8 @@ function RegenerateMenu({ running, runId, versionId, onSubmitted }: {
     }
   };
   const disabled = busy || running;
+  const shownTier = (running ? lockedTier : null) ?? tier;
+  const stopInProgress = stopping || runStatus === "stopping";
   const stop = async () => {
     if (runId == null) return;
     if (!window.confirm("确定停止本次晨报生成吗？已完成的阶段结果和历史记录会保留，尚未完成的晨报不会发布。")) {
@@ -179,6 +185,7 @@ function RegenerateMenu({ running, runId, versionId, onSubmitted }: {
     setErrorMessage(null);
     try {
       await stopRun(runId);
+      void fetchProgress(runId).then(onSnapshot).catch(() => undefined);
     } catch (e) {
       const err = e as { message?: string };
       setErrorMessage(`停止请求失败：${err.message ?? "未知错误"}`);
@@ -187,19 +194,33 @@ function RegenerateMenu({ running, runId, versionId, onSubmitted }: {
   };
   return (
     <div className="flex items-center gap-2">
-      <Button size="sm" disabled={disabled} onClick={() => run("generate")}>
-        <RefreshCw className={cn("mr-1 h-4 w-4", busy && "animate-spin")} /> 重新生成
-      </Button>
-      <Button size="sm" variant="outline" disabled={disabled || versionId == null} title="复用采集与分析结果，仅重新组装正文，不调用模型" onClick={() => run("reassemble")}>
-        重新组装
-      </Button>
+      <label className="flex items-center gap-1 text-xs text-neutral-500 dark:text-neutral-400">
+        评估档位
+        <select
+          aria-label="评估档位"
+          value={shownTier}
+          disabled={disabled}
+          onChange={(event) => setTier(event.target.value as EvaluationTier)}
+          className="rounded border border-neutral-300 bg-transparent px-1 py-0.5 text-xs disabled:opacity-60 dark:border-neutral-600"
+        >
+          <option value="light">轻</option>
+          <option value="medium">中</option>
+          <option value="heavy">重</option>
+        </select>
+      </label>
+      {published !== undefined && (
+        <Button size="sm" disabled={disabled} onClick={run}>
+          <RefreshCw className={cn("mr-1 h-4 w-4", busy && "animate-spin")} />
+          {published ? "重新生成" : "生成今日晨报"}
+        </Button>
+      )}
       <Button
         size="sm"
         variant="outline"
-        disabled={!running || stopping}
+        disabled={!running || stopInProgress}
         onClick={stop}
       >
-        {stopping ? "正在停止…" : "停止生成"}
+        {stopInProgress ? "正在停止…" : "停止生成"}
       </Button>
       {errorMessage && (
         <span className="text-xs text-red-600" role="alert">{errorMessage}</span>
@@ -212,12 +233,7 @@ function ReportTab({ data, loading, error }: { data?: Report; loading: boolean; 
   if (loading) return <p className="text-sm text-neutral-500">加载中…</p>;
   if (error) return <p role="alert" className="text-sm text-red-600">晨报加载失败，请刷新重试。</p>;
   if (!data) {
-    return (
-      <div className="text-sm text-neutral-500">
-        <p>尚未生成晨报。</p>
-        <p className="mt-1 text-xs">可点击右上角「重新生成」立即生成；每天 08:30 会自动生成。</p>
-      </div>
-    );
+    return <p className="text-sm text-neutral-500">今日尚未发布</p>;
   }
   return (
     <article className="mx-auto max-w-3xl text-[15px] leading-7 text-neutral-800 dark:text-neutral-200">
@@ -252,7 +268,6 @@ function HistoryTab({ current, onSelect }: {
           >
             <span className="font-medium">{item.report_date}</span>
             <span className="text-neutral-500">v{item.version_no}</span>
-            {item.is_primary && <Star className="h-3.5 w-3.5 fill-current" />}
             <span className="ml-auto text-xs text-neutral-400">{item.created_at.slice(0, 16)}</span>
           </button>
         </li>
@@ -269,7 +284,8 @@ const STAGE_PURPOSE: Record<string, string> = {
   personal_analysis: "准备只读个人数据与数量检查，缺失记录不等于没有进展",
   goal_analysis: "仅根据昨日活动、长期计划及个人记录识别目标进展，不接收新闻（Subagent）",
   advice: "仅根据个人数据与目标分析形成 0–3 条行动建议，不接收新闻（后置）",
-  editor: "仅用程序将来源新闻、个人记录和分析结果组装为五部分正文，不调用模型",
+  evaluation: "轻档单次整组评估候选建议，逐条核对事实、依据与去向；不执行动作",
+  editor: "仅用程序将来源新闻、建议与依据快照组装为正文，不调用模型",
   publish: "保存报告版本，不更新向量索引",
 };
 
@@ -302,7 +318,7 @@ function StageIcon({ status }: { status: string }) {
     case "running": return <Loader2 className={cn(cls, "animate-spin text-sky-600")} />;
     case "warning": return <AlertTriangle className={cn(cls, "text-amber-600")} />;
     case "failed": return <XCircle className={cn(cls, "text-red-600")} />;
-    case "interrupted": return <MinusCircle className={cn(cls, "text-neutral-500")} />;
+    case "interrupted": case "cancelled": return <MinusCircle className={cn(cls, "text-neutral-500")} />;
     default: return <Circle className={cn(cls, "text-neutral-300")} />;
   }
 }
@@ -377,7 +393,7 @@ function ProgressPanel({ snap, onSnapshot }: {
   const nowServer = () => Date.now() + serverOffset;
 
   const run = snap?.run ?? null;
-  const currentStage = snap?.stages.find((s) => s.status === "running") ?? null;
+  const currentStage = active ? snap?.stages.find((s) => s.status === "running") : undefined;
   const elapsedRun = run?.started_at
     ? Math.max(0, nowServer() - new Date(run.started_at).getTime())
     : null;
@@ -395,14 +411,15 @@ function ProgressPanel({ snap, onSnapshot }: {
 
       {run && snap && (
         <div className="space-y-1 px-4 pb-1 text-xs text-neutral-600">
+          <p>报告日 {run.run_date}</p>
           <div className="flex items-center gap-2">
             <span className={cn("rounded px-1.5 py-0.5", STATUS_META[run.status]?.className ?? "bg-neutral-100")}>
-              {STATUS_META[run.status]?.label ?? run.status}
+              {run.status === "interrupted" ? "运行中断" : STATUS_META[run.status]?.label ?? run.status}
             </span>
             <span>开始 {fmtClock(run.started_at)}</span>
             <span className="inline-flex items-center gap-0.5">
               <Clock className="h-3 w-3" />
-              {run.status === "success" || run.status === "failed" || run.status === "degraded"
+              {!snap.active
                 ? fmtDuration(run.finished_at && run.started_at
                     ? new Date(run.finished_at).getTime() - new Date(run.started_at).getTime()
                     : null)
@@ -412,6 +429,11 @@ function ProgressPanel({ snap, onSnapshot }: {
               阶段 {snap.done_count}/{snap.total_count}
             </span>
           </div>
+          {!snap.active && !run.version_id && run.unpublished_reason && (
+            <p className="rounded bg-amber-50 px-2 py-1 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300">
+              {run.unpublished_reason}
+            </p>
+          )}
           {currentStage && (
             <p className="truncate">
               当前：<span className="font-medium text-sky-700">{currentStage.title}</span>
@@ -592,15 +614,19 @@ function HistoryModal({ date, versionNo, onClose }: {
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
-  const download = () => {
+  const download = async () => {
     if (!data) return;
-    const blob = new Blob([data.content_md], { type: "text/markdown;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `晨报-${data.report_date}-v${data.version_no}.md`;
-    a.click();
-    URL.revokeObjectURL(url);
+    try {
+      const response = await fetch(`/api/morning/report/${data.id}/markdown`);
+      if (!response.ok) return;
+      const text = await response.text();
+      const link = document.createElement("a");
+      link.href = `data:text/markdown;charset=utf-8,${encodeURIComponent(text)}`;
+      link.download = `晨报-${data.report_date}-v${data.version_no}.md`;
+      link.click();
+    } catch {
+      // 下载失败保持弹窗，不影响阅读
+    }
   };
 
   return (
@@ -621,7 +647,6 @@ function HistoryModal({ date, versionNo, onClose }: {
             </h2>
             <p className="text-xs text-neutral-500">
               {date} · 版本 v{versionNo}
-              {data?.is_primary ? "（主报告）" : ""}
             </p>
           </div>
           <div className="flex items-center gap-2">

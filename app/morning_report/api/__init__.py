@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 
-from .deps import get_mr_session, get_mr_settings, get_hub_session
+from .deps import get_mr_session, get_mr_settings
 from .logs import router as logs_router
 from .news import router as news_router
 from .progress import router as progress_router
@@ -20,4 +20,18 @@ morning_router.include_router(report_router)
 morning_router.include_router(logs_router)
 morning_router.include_router(progress_router)
 
-__all__ = ["morning_router", "get_mr_session", "get_mr_settings", "get_hub_session"]
+
+@morning_router.post("/runs/collect", include_in_schema=False)
+@morning_router.post("/runs/generate", include_in_schema=False)
+@morning_router.post("/reassemble", include_in_schema=False)
+def retired_generation_endpoint() -> None:
+    # 有前端构建时，显式交给宿主的 404 处理器，避免落入 SPA 挂载点的 405。
+    raise HTTPException(status_code=404)
+
+
+@morning_router.get("/personal_context", include_in_schema=False)
+def retired_personal_context() -> None:
+    raise HTTPException(status_code=404)
+
+
+__all__ = ["morning_router", "get_mr_session", "get_mr_settings"]

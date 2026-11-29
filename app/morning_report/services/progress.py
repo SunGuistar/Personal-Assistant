@@ -14,10 +14,11 @@ from datetime import datetime, timezone, timedelta
 
 from contextlib import contextmanager
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, sessionmaker
 
-from ..models import RunRecord, RunStage, RunLog
+from ..models import ReportVersion, RunRecord, RunStage, RunLog
+from .cancel import GenerationCancelled
 
 logger = logging.getLogger(__name__)
 
@@ -31,12 +32,14 @@ STAGE_DEFS: list[dict] = [
     {"stage": "personal_analysis", "title": "个人数据准备", "group": None},
     {"stage": "goal_analysis", "title": "目标分析 Subagent", "group": None},
     {"stage": "advice", "title": "建议 Subagent", "group": None},
+    {"stage": "evaluation", "title": "建议评估", "group": None},
     {"stage": "editor", "title": "正文组装", "group": None},
     {"stage": "publish", "title": "发布归档", "group": None},
 ]
 STAGE_ORDER = {d["stage"]: i for i, d in enumerate(STAGE_DEFS)}
-TERMINAL_RUN_STATUS = ("success", "failed", "degraded", "cancelled")
-ACTIVE_RUN_STATUS = ("pending", "running", "stopping")
+TERMINAL_RUN_STATUS = ("success", "failed", "degraded", "cancelled", "interrupted")
+PUBLISHABLE_RUN_STATUS = ("pending", "running")
+ACTIVE_RUN_STATUS = (*PUBLISHABLE_RUN_STATUS, "stopping")
 
 _KEY_RE = re.compile(r"sk-[A-Za-z0-9_\-]{6,}")
 _SENSITIVE_KEYS = {"prompt", "prompts", "api_key", "apikey", "authorization", "messages", "system"}
@@ -44,6 +47,22 @@ _SENSITIVE_KEYS = {"prompt", "prompts", "api_key", "apikey", "authorization", "m
 
 def _now() -> str:
     return datetime.now(CST).isoformat()
+
+
+def start_run(mr: Session, run_id: int) -> RunRecord:
+    started = mr.execute(update(RunRecord).where(
+        RunRecord.id == run_id, RunRecord.status.in_(PUBLISHABLE_RUN_STATUS),
+    ).values(status="running", started_at=_now()))
+    if not started.rowcount:
+        raise GenerationCancelled()
+    mr.commit()
+    return mr.get(RunRecord, run_id)
+
+
+def published_version_id(mr: Session, run_id: int) -> int | None:
+    return mr.scalar(select(ReportVersion.id).where(
+        ReportVersion.run_id == run_id, ReportVersion.status == "published",
+    ).order_by(ReportVersion.id.desc()).limit(1))
 
 
 def sanitize(data):
@@ -242,10 +261,21 @@ def snapshot(mr: Session, run_id: int, stall_seconds: int = 150) -> dict:
         ).scalars().all()
     ][::-1]
     done = sum(1 for s in stages if s["status"] in ("success", "skipped", "warning"))
+    version_id = None
+    if run.status in ("success", "degraded") and run.kind == "generate":
+        version_id = published_version_id(mr, run_id)
+    unpublished_reason = None
+    if version_id is None and run.kind == "generate" and run.status in ("success", "degraded"):
+        publish_row = by_stage.get("publish")
+        if publish_row is not None and (publish_row.status == "skipped"
+                                        or (publish_row.data or {}).get("published") is False):
+            unpublished_reason = (publish_row.reason or "").strip() or "未发布：暂无可发布内容"
     return {
         "run": {
             "id": run.id, "run_date": run.run_date, "kind": run.kind, "status": run.status,
+            "evaluation_tier": run.evaluation_tier or "light",
             "error": run.error, "started_at": run.started_at, "finished_at": run.finished_at,
+            "version_id": version_id, "unpublished_reason": unpublished_reason,
         },
         "active": run.status in ACTIVE_RUN_STATUS,
         "stages": stages,
@@ -258,12 +288,11 @@ def snapshot(mr: Session, run_id: int, stall_seconds: int = 150) -> dict:
 
 
 def active_run(mr: Session, report_date: str) -> RunRecord | None:
-    """当日活动任务（pending/running 优先），否则当日最近一个任务（用于展示终态）。"""
+    """活动任务优先（任意报告日，跨午夜仍可发现），否则当日最近一个任务（用于展示终态）。"""
 
     active = mr.execute(
         select(RunRecord).where(
-            RunRecord.run_date == report_date, RunRecord.kind == "generate",
-            RunRecord.status.in_(ACTIVE_RUN_STATUS),
+            RunRecord.kind == "generate", RunRecord.status.in_(ACTIVE_RUN_STATUS),
         ).order_by(RunRecord.id.desc()).limit(1)
     ).scalars().first()
     if active is not None:
@@ -275,15 +304,63 @@ def active_run(mr: Session, report_date: str) -> RunRecord | None:
     ).scalars().first()
 
 
+def complete_publication_stage(mr: Session, version: ReportVersion, finished_at: str) -> dict:
+    """在发布事务中记录版本关联和完成事件。"""
+    details = {"version_id": version.id, "version_no": version.version_no,
+               "is_primary": version.is_primary}
+    stage = mr.scalar(select(RunStage).where(
+        RunStage.run_id == version.run_id, RunStage.stage == "publish"))
+    if stage is None:
+        stage = RunStage(run_id=version.run_id, stage="publish", title="发布归档",
+                         sort_order=STAGE_ORDER["publish"], attempts=1)
+        mr.add(stage)
+    stage.status = "success"
+    stage.summary = f"版本 v{version.version_no} 已发布"
+    stage.data = {**(stage.data or {}), **details}
+    stage.finished_at = finished_at
+    stage.last_event_at = finished_at
+    stage.elapsed_ms = _elapsed_ms(stage.started_at, finished_at)
+    return details
+
+
+def reconcile_stale_runs(mr: Session) -> int:
+    """启动恢复只核对已落库的事实，永不重新提交任务。"""
+    stale = mr.scalars(select(RunRecord).where(RunRecord.status.in_(ACTIVE_RUN_STATUS))).all()
+    for run in stale:
+        version = mr.scalar(select(ReportVersion).where(
+            ReportVersion.run_id == run.id, ReportVersion.status == "published",
+        ).order_by(ReportVersion.id.desc()).limit(1))
+        if version is None:
+            run.status = "interrupted"
+            run.error = "进程重启，任务中断（可重新提交）"
+            run.finished_at = _now()
+            continue
+        sections = version.sections or {}
+        personal = mr.scalar(select(RunLog).where(
+            RunLog.run_id == run.id, RunLog.stage == "personal_context",
+        ).order_by(RunLog.id.desc()).limit(1))
+        degraded = (
+            (sections.get("assembly_input") or {}).get("coverage_notes")
+            or any((sections.get(key) or {}).get("status") == "failed" for key in ("goal", "advice"))
+            or (personal and (personal.detail or {}).get("status") in ("failed", "empty"))
+        )
+        run.status = "degraded" if degraded and version.generation_mode != "reassemble" else "success"
+        run.finished_at = version.created_at or _now()
+        run.snapshot_id = version.snapshot_id
+        run.error = None
+        complete_publication_stage(mr, version, run.finished_at)
+    interrupt_stale_stages(mr)
+    return len(stale)
+
+
 def interrupt_stale_stages(mr: Session) -> int:
     """进程重启后，遗留 running 阶段标记 interrupted（与 run_records 启动清理配套）。"""
 
-    from sqlalchemy import update
-
+    now = _now()
     rows = mr.execute(
         update(RunStage).where(RunStage.status == "running")
         .values(status="interrupted", reason="进程重启，阶段状态待确认",
-                finished_at=_now())
+                finished_at=now, last_event_at=now)
     ).rowcount
     mr.commit()
     return rows or 0

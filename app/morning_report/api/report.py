@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Request
-from pydantic import BaseModel
+from datetime import datetime, timedelta, timezone
+from typing import Literal
+
+from fastapi import APIRouter, Depends, Request, Response
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from ...exceptions import NotFoundError
+from ...exceptions import DomainError, NotFoundError
 from ..models import ReportVersion, RunRecord, TokenUsage
+from ..services.progress import published_version_id
 from .deps import get_mr_session
 
 router = APIRouter()
+
+
+def _beijing_now() -> datetime:
+    return datetime.now(timezone(timedelta(hours=8)))
 
 
 def _version_out(v: ReportVersion, mr: Session) -> dict:
@@ -32,20 +40,44 @@ def _version_out(v: ReportVersion, mr: Session) -> dict:
 def get_report(
     report_date: str | None = None,
     version_no: int | None = None,
+    scope: Literal["today"] | None = None,
     mr: Session = Depends(get_mr_session),
 ) -> dict | None:
-    """默认无已发布晨报时返回正常空状态；显式日期/版本不存在仍返回404。"""
+    """当日及默认查询允许空结果，指定日期或版本不存在时返回 404。"""
+    if scope == "today":
+        if report_date is not None or version_no is not None:
+            raise DomainError("当日查询不能同时指定报告日或版本", code="invalid_report_scope", status_code=422)
+        report_date = _beijing_now().date().isoformat()
     q = select(ReportVersion).where(ReportVersion.status == "published")
     if report_date is not None:
         q = q.where(ReportVersion.report_date == report_date)
     if version_no is not None:
         q = q.where(ReportVersion.version_no == version_no)
-    v = mr.execute(q.order_by(ReportVersion.report_date.desc(), ReportVersion.id.desc()).limit(1)).scalars().first()
+    if scope == "today":
+        q = q.order_by(ReportVersion.version_no.desc(), ReportVersion.id.desc())
+    else:
+        q = q.order_by(ReportVersion.report_date.desc(), ReportVersion.id.desc())
+    v = mr.scalars(q.limit(1)).first()
     if v is None:
-        if report_date is None and version_no is None:
+        if scope == "today" or (report_date is None and version_no is None):
             return None
         raise NotFoundError("报告不存在")
     return _version_out(v, mr)
+
+
+@router.get("/report/{version_id}/markdown")
+def download_markdown(version_id: int, mr: Session = Depends(get_mr_session)) -> Response:
+    """下载指定已发布版本的 Markdown：原文含已保存的依据、链接与评估原因。"""
+
+    version = mr.get(ReportVersion, version_id)
+    if version is None or version.status != "published":
+        raise NotFoundError("报告不存在")
+    filename = f"morning-report-{version.report_date}-v{version.version_no}.md"
+    return Response(
+        content=version.content_md or "",
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.get("/history")
@@ -62,20 +94,23 @@ def history(mr: Session = Depends(get_mr_session)) -> dict:
 class RegenerateIn(BaseModel):
     report_date: str | None = None
     mode: str = "reuse"  # 兼容旧客户端，统一重新生成，不再区分 full
+    client_request_id: str | None = Field(default=None, min_length=1, max_length=128)
+    evaluation_tier: Literal["light", "medium", "heavy"] = "light"
+
+
+def _accepted(run: RunRecord, mr: Session, *, reused: bool) -> dict:
+    return {
+        "run_id": run.id, "mode": "reuse", "status": run.status,
+        "report_date": run.run_date, "version_id": published_version_id(mr, run.id),
+        "evaluation_tier": run.evaluation_tier or "light", "reused": reused,
+    }
 
 
 @router.post("/regenerate", status_code=202)
 def regenerate(body: RegenerateIn, request: Request, mr: Session = Depends(get_mr_session)) -> dict:
-    """重新生成：旧版本全部保留，新成功结果为附加版本（除非当日尚无主报告）。"""
-    from datetime import datetime, timedelta, timezone
-
-    from ..models import RunRecord
+    """手动生成当日晨报；同一 client_request_id 的重试返回原任务。"""
     from ..services import report_service
 
-    date = body.report_date or datetime.now(timezone(timedelta(hours=8))).date().isoformat()
-    run = RunRecord(run_date=date, kind="generate", status="pending")
-    mr.add(run)
-    mr.commit()
     settings = request.app.state.mr_settings
 
     def fn(session, run_id):
@@ -87,40 +122,10 @@ def regenerate(body: RegenerateIn, request: Request, mr: Session = Depends(get_m
             cancel_token=request.app.state.mr_runner.token_for(run_id),
         )
 
-    if not request.app.state.mr_runner.submit("generate", run.id, fn):
-        mr.delete(run)
-        mr.commit()
-        from ...exceptions import DomainError
-        raise DomainError("已有一期生成在进行中，请勿重复提交", code="task_conflict", status_code=409)
-    return {"run_id": run.id, "mode": "reuse", "status": "pending"}
-
-
-class ReassembleIn(BaseModel):
-    version_id: int
-
-
-@router.post("/reassemble", status_code=202)
-def reassemble(body: ReassembleIn, request: Request, mr: Session = Depends(get_mr_session)) -> dict:
-    from ..services.report_actions import assembly_state, run_reassemble
-    source = mr.get(ReportVersion, body.version_id)
-    if source is None or source.status != "published":
-        raise NotFoundError("待组装的晨报不存在")
-    assembly_state(mr, source)  # 提交前检查；禁止缺数据时偷偷重新采集或调用模型。
-    run = RunRecord(run_date=source.report_date, kind="generate", status="pending")
-    mr.add(run)
-    mr.commit()
-
-    def fn(session, run_id):
-        return run_reassemble(session, run_id, body.version_id,
-            mr_session_factory=request.app.state.mr_session_factory,
-            cancel_token=request.app.state.mr_runner.token_for(run_id))
-
-    if not request.app.state.mr_runner.submit("generate", run.id, fn):
-        mr.delete(run)
-        mr.commit()
-        from ...exceptions import DomainError
-        raise DomainError("已有晨报任务在进行中", code="task_conflict", status_code=409)
-    return {"run_id": run.id, "status": "pending"}
+    run, created = report_service.submit_manual_run(
+        mr, body.report_date, _beijing_now(), body.client_request_id,
+        request.app.state.mr_runner, fn, body.evaluation_tier)
+    return _accepted(run, mr, reused=not created)
 
 
 @router.get("/usage")

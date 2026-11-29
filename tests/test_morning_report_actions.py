@@ -38,32 +38,36 @@ def test_reassemble_reuses_saved_results_and_records_zero_tokens(fclient, monkey
         output = mr.get(ReportVersion, result["publish"]["version_id"])
         assert source.content_md == "旧排版" and output.version_no == 2
         assert output.generation_mode == "reassemble" and output.snapshot_id == source.snapshot_id
-        assert "原有成果" in output.content_md and "原有总结。" in output.content_md
         assert "原有建议" in output.content_md and "原始缺失原因" in output.content_md
+        assert "## 三、今日建议" in output.content_md and "我的昨日" not in output.content_md
         assert output.sections["yesterday_content"] == source.sections["yesterday_content"]
         assert output.sections["goal"] == source.sections["goal"]
         assert not mr.execute(select(TokenUsage).where(TokenUsage.run_id == run_id)).scalars().all()
         stages = {row.stage: row.status for row in mr.execute(select(RunStage).where(RunStage.run_id == run_id)).scalars()}
         assert stages["editor"] == stages["publish"] == "success"
-        assert all(stages[key] == "skipped" for key in ("collect", "snapshot", "info_analysis", "personal_analysis", "goal_analysis", "advice"))
+        assert all(stages[key] == "skipped" for key in ("collect", "snapshot", "info_analysis", "personal_analysis", "goal_analysis", "advice", "evaluation"))
     history = fclient.get("/api/morning/history").json()["items"]
     assert len(history) == 1 and history[0]["version_no"] == 2
 
 
-def test_reassemble_api_conflict_and_missing_inputs(fclient):
+def test_retired_reassemble_does_not_change_saved_report_or_submit(fclient, monkeypatch):
+    import pytest
+
+    def submit(*args):
+        pytest.fail("retired reassembly submitted a task")
+
+    monkeypatch.setattr(fclient.app.state.mr_runner, "submit", submit)
     sf = fclient.app.state.mr_session_factory
     with sf() as mr:
         source_id = seed(mr)
-        run = RunRecord(run_date="2026-11-10", kind="generate", status="running")
-        mr.add(run); mr.commit()
-    assert fclient.post("/api/morning/reassemble", json={"version_id": source_id}).status_code == 409
-    assert fclient.post("/api/morning/reassemble", json={"version_id": 99999}).status_code == 404
-    with sf() as mr:
-        source = mr.get(ReportVersion, source_id)
-        source.sections = {}
-        mr.commit()
     result = fclient.post("/api/morning/reassemble", json={"version_id": source_id})
-    assert result.status_code == 409 and result.json()["detail"]["code"] == "assembly_input_missing"
+    assert result.status_code == 404
+    historical = fclient.get("/api/morning/report?report_date=2026-11-10&version_no=1")
+    assert historical.status_code == 200
+    assert historical.json()["id"] == source_id
+    assert historical.json()["content_md"] == "旧排版"
+    with sf() as mr:
+        assert len(mr.scalars(select(RunRecord)).all()) == 1
 
 
 def test_reassemble_legacy_uses_saved_news_and_snapshot(fclient):
@@ -110,19 +114,15 @@ def test_cancelled_reassembly_never_publishes(fclient):
         assert len(mr.execute(select(ReportVersion)).scalars().all()) == 1
 
 
-def test_reassemble_api_submits_same_generation_task_lane(fclient, monkeypatch):
+def test_missing_saved_inputs_do_not_prevent_reading_old_report(fclient):
     sf = fclient.app.state.mr_session_factory
     with sf() as mr:
         source_id = seed(mr)
-    submitted = []
-    monkeypatch.setattr(fclient.app.state.mr_runner, "submit", lambda kind, run_id, fn: submitted.append((kind, run_id, fn)) or True)
-    result = fclient.post("/api/morning/reassemble", json={"version_id": source_id})
-    assert result.status_code == 202
-    assert submitted[0][0] == "generate"
-    assert submitted[0][1] == result.json()["run_id"]
-    with sf() as mr:
-        run = mr.get(RunRecord, result.json()["run_id"])
-        assert run.run_date == "2026-11-10" and run.status == "pending"
+        mr.get(ReportVersion, source_id).sections = {}
+        mr.commit()
+    result = fclient.get("/api/morning/report?report_date=2026-11-10&version_no=1")
+    assert result.status_code == 200
+    assert result.json()["content_md"] == "旧排版"
 
 
 def test_reassembling_old_date_does_not_replace_current_day_report(fclient):

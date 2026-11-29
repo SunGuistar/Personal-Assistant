@@ -12,7 +12,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import Boolean, Column, Float, Integer, JSON, String, Text
+from sqlalchemy import Boolean, Column, Float, Integer, JSON, String, Text, UniqueConstraint
 
 from .db import MRBase
 
@@ -38,6 +38,8 @@ class RunRecord(MRBase):
     error = Column(Text)
     stop_reason = Column(String(64))  # 用户主动停止等（迁移 v3 追加）
     stopped_at = Column(String(32))
+    client_request_id = Column(String(128), unique=True, index=True)  # 同一次提交的重试标识（迁移 v6）
+    evaluation_tier = Column(String(8))  # light/medium/heavy，受理时锁定（迁移 v8）
     created_at = Column(String(32), default=_ts)
 
 
@@ -67,7 +69,8 @@ class NewsItem(MRBase):
     collected_at = Column(String(32), default=_ts)
     is_important = Column(Boolean, nullable=False, default=False, server_default="0")
     content_status = Column(String(16), default="summary")
-    content_hash = Column(String(64), index=True)  # sha1(规范化标题+来源)，精确去重键
+    content_hash = Column(String(64), index=True)  # sha1(规范化标题+来源)，仅用于兼容与去重诊断
+    entry_key = Column(String(64), index=True)  # 独立资讯条目的稳定身份；复用副本共享（迁移 v10）
     event_group_id = Column(Integer, index=True)  # 同事件归组（保守，不删原始）
     dedupe_status = Column(String(20), default="unique")
     raw_ref = Column(JSON)  # 来源原始字段（AIHOT item / 归档行），便于追溯
@@ -207,6 +210,40 @@ class PersonalEventSnapshot(MRBase):
     event_time = Column(String(32))  # 证据时间（有则填）
     summary = Column(Text, nullable=False)
     payload = Column(JSON)
+    created_at = Column(String(32), default=_ts)
+
+
+class PersonalContextCache(MRBase):
+    """同日生成的个人记录冻结缓存；按类别保存信号与记录副本（迁移 v7）。"""
+
+    __tablename__ = "personal_context_cache"
+    __table_args__ = (UniqueConstraint("report_date", "category",
+                                       name="uq_personal_context_cache_day_category"),)
+
+    id = Column(Integer, primary_key=True)
+    report_date = Column(String(10), nullable=False, index=True)
+    category = Column(String(32), nullable=False)
+    signal = Column(String(128), nullable=False)
+    records = Column(JSON, nullable=False)
+    run_id = Column(Integer)
+    frozen_at = Column(String(32))
+    created_at = Column(String(32), default=_ts)
+
+
+class CommunitySearchCache(MRBase):
+    """同日社区检索结果；按主题保存，ok 可复用，空/失败下次重试（迁移 v9）。"""
+
+    __tablename__ = "community_search_cache"
+    __table_args__ = (UniqueConstraint("report_date", "topic",
+                                       name="uq_community_search_cache_day_topic"),)
+
+    id = Column(Integer, primary_key=True)
+    report_date = Column(String(10), nullable=False, index=True)
+    topic = Column(String(80), nullable=False)
+    status = Column(String(8), nullable=False)  # ok/empty/failed
+    reason = Column(Text)
+    results = Column(JSON, nullable=False, default=list)
+    queried_at = Column(String(32))
     created_at = Column(String(32), default=_ts)
 
 

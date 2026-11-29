@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""AIHOT 最新日报策略：解析/落库/展示顺序、去重、降级、确定性组装注入（假模型/假 HTTP/临时库）。"""
+"""AIHOT 最新日报策略：解析/落库/展示顺序、独立收录、降级、确定性组装注入（假模型/假 HTTP/临时库）。"""
 
 from __future__ import annotations
 
@@ -48,8 +48,8 @@ def daily_payload(date=DATE, sections=None, flashes=None, highlights=None, lead=
 
 # ---------- 适配器解析 ----------
 
-def test_daily_parse_order_dedup_and_fields():
-    """sections 按原分类顺序 → flashes → highlights；跨区域按规范化链接去重。"""
+def test_daily_parse_keeps_independent_entries_in_order():
+    """sections 按原分类顺序 → flashes → highlights；同标题或同链接也分别收录。"""
     payload = daily_payload(
         sections=[{"label": "模型发布/更新", "items": [
             _entry("模型 A 发布", original="https://Example.com/a/", published="2026-11-10T10:00:00Z"),
@@ -57,17 +57,20 @@ def test_daily_parse_order_dedup_and_fields():
         ]}, {"label": "行业动态", "items": [
             _entry("行业 C 合作", original="https://example.com/c"),
         ]}],
-        flashes=[_entry("模型 A 发布", original="https://example.com/a"),  # 与栏目条目同链 → 去重
+        flashes=[_entry("模型 A 发布", original="https://example.com/a"),  # 与栏目条目同链也保留
                  _entry("快讯 D", aihot_link="https://aihot.news/i/d")],
-        highlights=[_entry("行业 C 合作", original="https://example.com/c"),  # 已出现 → 不重复
+        highlights=[_entry("行业 C 合作", original="https://example.com/c"),  # 同标题同链接也保留
                     _entry("精选 E", original="https://example.com/e")],
         lead={"title": "模型 A 发布", "leadParagraph": "头条"},
     )
     items = aihot.parse_daily_report(payload, DATE)
-    assert [i.title for i in items] == ["模型 A 发布", "模型 B 开源", "行业 C 合作", "快讯 D", "精选 E"]
-    assert [i.raw["display_order"] for i in items] == [1, 2, 3, 4, 5]
-    assert [i.raw["daily_kind"] for i in items] == ["section", "section", "section", "flash", "highlight"]
-    assert [i.raw["section_label"] for i in items] == ["模型发布/更新", "模型发布/更新", "行业动态", "快讯", "精选"]
+    assert [i.title for i in items] == [
+        "模型 A 发布", "模型 B 开源", "行业 C 合作", "模型 A 发布", "快讯 D", "行业 C 合作", "精选 E"]
+    assert [i.raw["display_order"] for i in items] == [1, 2, 3, 4, 5, 6, 7]
+    assert [i.raw["daily_kind"] for i in items] == [
+        "section", "section", "section", "flash", "flash", "highlight", "highlight"]
+    assert [i.raw["section_label"] for i in items] == [
+        "模型发布/更新", "模型发布/更新", "行业动态", "快讯", "快讯", "精选", "精选"]
     a, b = items[0], items[1]
     assert a.source_url == "https://Example.com/a/"  # 展示链接优先 original（原样保留）
     assert a.published_at == "2026-11-10T18:00:00+08:00"  # Z → CST
@@ -130,8 +133,8 @@ def test_assemble_escapes_markdown_and_sanitizes_links():
     lines = block.split("\n")
     assert lines[0] == "- [模型 \\[Pro\\] \\*增强\\* 发布](https://example.com/a)"
     assert lines[1] == "- [含括号标题(正式版)](https://example.com/b%281%29%20v2)"  # 括号/空格编码
-    assert lines[2] == "- 非法链接条目"  # 非 http/https 丢弃链接，不编造
-    assert lines[3] == "- 缺链接条目"
+    assert lines[2] == "- 非法链接条目（暂无来源链接）"  # 非 http/https 丢弃链接，不编造
+    assert lines[3] == "- 缺链接条目（暂无来源链接）"
     assert assemble_ai_list([]) == "（本期 AIHOT 日报不可用或无条目，AI 资讯列表缺失）"
 
 

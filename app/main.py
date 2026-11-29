@@ -37,7 +37,7 @@ def _build_optional_module(name, app, settings, session_factory):
     staged = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
     staged.state = app.state
     if name == "morning":
-        _init_morning_report(staged, settings, session_factory)
+        _init_morning_report(staged, settings)
     elif name == "wechat":
         from .services import wechat_jobs
         from .api.wechat import router as wechat
@@ -63,8 +63,8 @@ def _build_optional_module(name, app, settings, session_factory):
 
 
 @timed("晨报模块装配（含子阶段）")
-def _init_morning_report(app: FastAPI, settings: Settings, hub_session_factory) -> None:
-    """晨报 V2.0 模块装配：独立 SQLite + 独立路由（hub 只读访问经 app.state.session_factory）。"""
+def _init_morning_report(app: FastAPI, settings: Settings) -> None:
+    """晨报模块装配：独立 SQLite + 独立路由（hub 只读访问经 app.state.session_factory）。"""
 
     with stage("加载晨报路由与依赖"):
         from .morning_report import api as mr_api
@@ -85,66 +85,17 @@ def _init_morning_report(app: FastAPI, settings: Settings, hub_session_factory) 
     app.state.mr_runner = MorningRunner(app.state.mr_session_factory)
     app.include_router(mr_api.morning_router)
 
-    # 先恢复任务，再启动调度，避免新任务被误判为旧任务。
-    def configure_scheduler():
-        if not mr_settings.schedule_enabled:
-            return
-        from .morning_report.services import scheduler as mr_scheduler
-
-        with stage("装配晨报调度与分析依赖"):
-            scheduler, _ = mr_scheduler.create_scheduler(
-                mr_settings, app.state.mr_runner,
-                app.state.mr_session_factory, hub_session_factory,
-            )
-        app.state.mr_scheduler = scheduler
-
-        @timed("启动晨报调度器")
-        def _start_mr_scheduler() -> None:
-            if scheduler.running:
-                return
-            scheduler.start()
-            logger.info("晨报调度已启动：每天 %02d:%02d（Asia/Shanghai）",
-                        mr_settings.schedule_hour, mr_settings.schedule_minute)
-
-        _start_mr_scheduler()
-
-    # 进程重启后，遗留的 pending/running 晨报任务实际已不在执行（与 hub 任务同理）
     @app.on_event("startup")
     @timed("恢复晨报中断任务")
     def _reconcile_stale_mr_tasks() -> None:
-        from datetime import datetime as _dt
-        from datetime import timezone as _tz
-        from datetime import timedelta as _td
-
-        from sqlalchemy import select as _select
-
-        from .morning_report.models import RunRecord as _MRRun
-
-        def _dt_now() -> str:
-            return _dt.now(_tz(_td(hours=8))).isoformat()
-
+        from .morning_report.services.progress import reconcile_stale_runs
         with app.state.mr_session_factory() as s:
-            stale = s.execute(
-                _select(_MRRun).where(_MRRun.status.in_(["pending", "running"]))
-            ).scalars().all()
-            for task in stale:
-                task.status = "failed"
-                task.error = "进程重启，任务中断（可重新提交）"
-            if stale:
-                s.commit()
-                logger.info("晨报陈旧任务清理: %d 个标记为 failed", len(stale))
-        from .morning_report.services import progress as _mr_progress
-        n = _mr_progress.interrupt_stale_stages(s)
-        if n:
-            logger.info("晨报中断阶段清理: %d 个标记为 interrupted", n)
-
-    app.router.add_event_handler("startup", configure_scheduler)
+            recovered = reconcile_stale_runs(s)
+        if recovered:
+            logger.info("晨报启动恢复: %d 个任务已核对发布结果", recovered)
 
     @app.on_event("shutdown")
     def _close_morning_resources():
-        scheduler = getattr(app.state, "mr_scheduler", None)
-        if scheduler and scheduler.running:
-            scheduler.shutdown(wait=False)
         app.state.mr_runner.shutdown()
         mr_engine.dispose()
 
@@ -276,9 +227,6 @@ def create_app(settings: Settings | None = None, *, defer_modules: bool = True) 
             logger.error("模块初始化失败: module=%s error_type=%s source=%s:%s",
                          name, type(exc).__name__, Path(frame.filename).name, frame.lineno)
             if name == "morning":
-                scheduler = getattr(app.state, "mr_scheduler", None)
-                if scheduler and scheduler.running:
-                    scheduler.shutdown(wait=False)
                 runner = getattr(app.state, "mr_runner", None)
                 if runner:
                     runner.shutdown()
@@ -292,7 +240,7 @@ def create_app(settings: Settings | None = None, *, defer_modules: bool = True) 
         nonlocal active_lifespans
         active_lifespans += 1
         if active_lifespans > 1:
-            return  # 嵌套客户端复用现有模块，不重复启动调度或跨事件循环等待。
+            return  # 嵌套客户端复用现有模块，避免跨事件循环等待。
         readiness.home_ready = True
         for name in MODULE_PREFIXES:
             module_tasks.append(asyncio.create_task(load_module(name)))

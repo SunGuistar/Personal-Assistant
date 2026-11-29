@@ -1,6 +1,7 @@
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { api } from "../lib/api";
+import { ApiError, api } from "../lib/api";
 
 export interface Report {
   id: number;
@@ -45,52 +46,107 @@ export interface StatusOut {
 export const useMorningStatus = () =>
   useQuery({ queryKey: ["morning", "status"], queryFn: () => api<StatusOut>("/morning/status"), refetchInterval: 15000 });
 
-export const useMorningReport = (reportDate?: string, versionNo?: number) =>
-  useQuery({
-    queryKey: ["morning", "report", reportDate ?? "latest", versionNo ?? 0],
+const beijingDateFormat = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai" });
+const dayMs = 24 * 60 * 60 * 1000;
+const beijingOffsetMs = 8 * 60 * 60 * 1000;
+
+export function beijingReportDate(now = Date.now()) {
+  return beijingDateFormat.format(now);
+}
+
+function useBeijingReportDate(enabled: boolean) {
+  const [date, setDate] = useState(beijingReportDate);
+  useEffect(() => {
+    if (!enabled) return;
+    let timer: number;
+    const update = () => {
+      const now = Date.now();
+      setDate(beijingReportDate(now));
+      window.clearTimeout(timer);
+      timer = window.setTimeout(update, dayMs - ((now + beijingOffsetMs) % dayMs));
+    };
+    update();
+    document.addEventListener("visibilitychange", update);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", update);
+    };
+  }, [enabled]);
+  return date;
+}
+
+export function useMorningReport(reportDate?: string, versionNo?: number) {
+  const isToday = reportDate === undefined && versionNo === undefined;
+  const today = useBeijingReportDate(isToday);
+  return useQuery({
+    queryKey: ["morning", "report", isToday ? `today:${today}` : reportDate, versionNo ?? 0],
     queryFn: () => {
       const qs = [
         reportDate && `report_date=${reportDate}`,
         versionNo && `version_no=${versionNo}`,
+        isToday && "scope=today",
       ].filter(Boolean).join("&");
       return api<Report | null>(`/morning/report${qs ? `?${qs}` : ""}`);
     },
     retry: false,
     refetchInterval: 20000,
   });
+}
 
 export const useMorningHistory = () =>
   useQuery({ queryKey: ["morning", "history"], queryFn: () => api<{ items: HistoryItem[] }>("/morning/history") });
 
+export type EvaluationTier = "light" | "medium" | "heavy";
+
+const PENDING_SUBMISSION_KEY = "morning.pending-submission";
+let pendingSubmissionId: string | null = null;
+
+function newSubmissionId(): string {
+  return globalThis.crypto?.randomUUID?.()
+    ?? `mr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function readPendingSubmissionId(): string | null {
+  try {
+    return window.sessionStorage.getItem(PENDING_SUBMISSION_KEY) ?? pendingSubmissionId;
+  } catch {
+    return pendingSubmissionId;
+  }
+}
+
+function writePendingSubmissionId(id: string | null): void {
+  pendingSubmissionId = id;
+  try {
+    if (id) window.sessionStorage.setItem(PENDING_SUBMISSION_KEY, id);
+    else window.sessionStorage.removeItem(PENDING_SUBMISSION_KEY);
+  } catch {
+    // 存储不可用：本次页面内仍用模块变量保持同一次提交的标识。
+  }
+}
+
 export function useRegenerate() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (args: { report_date?: string }) =>
-      api<{ run_id: number }>("/morning/regenerate", { method: "POST", json: args }),
+    mutationFn: async (args: { report_date?: string; evaluation_tier?: EvaluationTier } = {}) => {
+      const clientRequestId = readPendingSubmissionId() ?? newSubmissionId();
+      writePendingSubmissionId(clientRequestId);
+      try {
+        const result = await api<{ run_id: number }>("/morning/regenerate", {
+          method: "POST", json: { ...args, client_request_id: clientRequestId },
+        });
+        writePendingSubmissionId(null);
+        return result;
+      } catch (error) {
+        // 4xx 是明确拒绝（如占用冲突），下一次点击属于新的独立提交。
+        if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
+          writePendingSubmissionId(null);
+        }
+        throw error;
+      }
+    },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["morning"] });
     },
-  });
-}
-
-export function useReassemble() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (version_id: number) => api<{ run_id: number }>("/morning/reassemble", {
-      method: "POST", json: { version_id },
-    }),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["morning"] }); },
-  });
-}
-
-export function useRunCollect() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (report_date?: string) =>
-      api<{ run_id: number }>(`/morning/runs/collect${report_date ? `?report_date=${report_date}` : ""}`, {
-        method: "POST",
-      }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["morning"] }),
   });
 }
 
@@ -98,7 +154,7 @@ export function useRunCollect() {
 
 export type StageStatus =
   | "pending" | "running" | "success" | "warning"
-  | "failed" | "skipped" | "interrupted";
+  | "failed" | "skipped" | "interrupted" | "cancelled";
 
 export interface StageInfo {
   stage: string;
@@ -129,9 +185,12 @@ export interface ProgressSnapshot {
     run_date: string;
     kind: string;
     status: string;
+    evaluation_tier?: string | null;
     error: string | null;
     started_at: string | null;
     finished_at: string | null;
+    version_id?: number | null;
+    unpublished_reason?: string | null;
   } | null;
   stages: StageInfo[];
   recent: RecentEvent[];
@@ -150,7 +209,7 @@ export const fetchActiveProgress = (reportDate?: string) =>
   api<ProgressSnapshot>(`/morning/progress/active${reportDate ? `?report_date=${reportDate}` : ""}`);
 
 export const stopRun = (runId: number) =>
-  api<{ run_id: number; status: string; note?: string }>(`/morning/runs/${runId}/stop`, {
+  api<{ run_id: number; status: string; note?: string; version_id?: number | null }>(`/morning/runs/${runId}/stop`, {
     method: "POST",
   });
 
@@ -174,6 +233,7 @@ export interface NewsReference {
   title: string;
   source_url: string | null;
   content_hash: string | null;
+  entry_key?: string | null;
   category: string;
   is_important: boolean;
 }
@@ -191,7 +251,7 @@ export function useNewsImportance() {
     onSuccess: (updated) => {
       qc.setQueriesData<{ items: NewsReference[] }>({ queryKey: ["morning", "report-news"] }, (old) =>
         old ? { items: old.items.map((item) => item.id === updated.id ||
-          (updated.content_hash && item.content_hash === updated.content_hash)
+          (updated.entry_key && item.entry_key === updated.entry_key)
           ? { ...item, is_important: updated.is_important } : item) } : old);
       void qc.invalidateQueries({ queryKey: ["morning", "report-news"] });
       void qc.invalidateQueries({ queryKey: ["morning", "favorites"] });

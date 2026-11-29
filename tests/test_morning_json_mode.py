@@ -93,8 +93,9 @@ def test_editor_never_asks_model_for_markdown(payload):
         pytest.fail("主编不得调用模型")
     deps = SimpleNamespace(cancel_token=None, progress=None, llm=SimpleNamespace(chat=chat), record=lambda *a: None)
     result = node_editor(state, deps)
-    assert "## 三、我的昨日" in result["draft"]
-    assert "## 四、今日建议" in result["draft"]
+    assert "## 三、今日建议" in result["draft"]
+    assert "## 四、信息说明" in result["draft"]
+    assert "我的昨日" not in result["draft"]
 
 
 @pytest.mark.parametrize("stage", ["goal_analysis", "advice"])
@@ -102,6 +103,9 @@ def test_json_mode_survives_real_agent_tool_loop(monkeypatch, stage):
     from app.morning_report.graph.subagents import LangChainSubagentRunner
     from app.morning_report.config import MRSettings
     monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    selected_model = "fixture-morning-model"
+    monkeypatch.setenv("PH_MR_DASHSCOPE_MODEL", selected_model)
+    monkeypatch.delenv("PH_MR_DASHSCOPE_BASE_URL", raising=False)
     runner = LangChainSubagentRunner(MRSettings())
     runner.configure_context({"daily_pending": [{"source_id": "daily_tasks:1", "title": "项目", "done": False}]}, None)
     response = {"status": "finished"}
@@ -115,6 +119,7 @@ def test_json_mode_survives_real_agent_tool_loop(monkeypatch, stage):
         assert route.call_count == 2
         for call in route.calls:
             body = json.loads(call.request.content)
+            assert body["model"] == selected_model
             assert body["response_format"] == {"type": "json_object"}
             assert body["enable_thinking"] is False
         assert runner.last_tool_calls[stage] == 1
@@ -130,6 +135,6 @@ def test_editor_decodes_json_and_keeps_markdown_output():
     deps = SimpleNamespace(cancel_token=None, progress=None, llm=SimpleNamespace(chat=chat), record=lambda *a: None)
     draft = node_editor(state, deps)["draft"]
     assert draft.startswith("# 今日晨报")
-    assert "## 一、开篇速览" in draft and "## 五、信息说明" in draft
+    assert "## 一、开篇速览" in draft and "## 四、信息说明" in draft
     assert "https://example.com/d1" in draft and "{{AI_NEWS_LIST}}" not in draft
     assert '"content_md"' not in draft

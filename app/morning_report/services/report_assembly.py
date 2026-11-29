@@ -1,5 +1,15 @@
 """个人回顾和建议的确定性排版，不调用模型、不新增分析结论。"""
 import re
+from urllib.parse import urlsplit
+
+
+def _http_url(value) -> str:
+    text = str(value or "").strip()
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return ""
+    return text if parts.scheme in ("http", "https") and parts.hostname else ""
 
 
 def _text(value):
@@ -111,8 +121,14 @@ def _legacy_build_yesterday(personal: dict, goal: dict) -> dict:
 
 
 def display_yesterday(mr, version, sections: dict) -> dict:
-    """旧报告仅从同轮快照补齐展示，不写回历史数据。"""
+    """旧报告仅从同轮快照补齐展示，不写回历史数据。
+
+    V3 新报告不再包含「我的昨日」小节，不为其派生历史回顾。
+    """
     if isinstance(sections.get("yesterday_content"), dict):
+        return sections
+    content_md = getattr(version, "content_md", None)
+    if content_md is not None and "我的昨日" not in content_md:
         return sections
     from sqlalchemy import select
     from ..models import PersonalEventSnapshot
@@ -123,6 +139,54 @@ def display_yesterday(mr, version, sections: dict) -> dict:
         personal = {"daily_done": [dict(row.payload or {}, source_id=f"daily_tasks:{row.record_id}") for row in snapshots]}
         sections = dict(sections, yesterday_content=build_yesterday(personal, sections.get("goal") or {}))
     return sections
+
+
+ADVICE_DESTINATION_LABELS = {"daily_plan": "每日计划", "long_term_plan": "长期计划", "memo": "随手备忘"}
+EVALUATION_LABELS = {"passed": "通过", "fact_error": "评估发现事实错误", "not_passed": "未取得通过结论"}
+
+
+def advice_section(advice: dict) -> str:
+    """今日建议的确定性排版：去向、依据、下一步、评估结论与依据记录快照。"""
+
+    advices = advice.get("advices") or []
+    lines: list[str] = []
+    if advice.get("status") == "failed":
+        lines.append("暂未生成建议：建议分析失败（" + _text(advice.get("error") or "未知错误") + "）。")
+    elif not advices:
+        kind = advice.get("reason_kind")
+        if kind == "analysis_failed":
+            lines.append("暂未生成建议：本轮候选未通过校验，按分析失败处理。")
+        elif kind == "data_gap":
+            lines.append("暂未生成建议：个人数据读取存在缺口，无法判断今天值得做的事。")
+        else:
+            lines.append("暂未生成建议：本轮个人记录不足以支持新的具体行动。")
+    else:
+        for index, item in enumerate(advices, 1):
+            destination = ADVICE_DESTINATION_LABELS.get(item.get("destination"), "未指定去向")
+            lines.append(f"{index}. **{_title(item.get('content'))}**（去向：{destination}）")
+            lines.append("   - 依据：" + _text(item.get("basis")))
+            lines.append("   - 下一步：" + _text(item.get("next_step")))
+            evaluation = item.get("evaluation") or {}
+            label = EVALUATION_LABELS.get(evaluation.get("status"), "未取得通过结论")
+            reason = _text(evaluation.get("reason"))
+            if reason and evaluation.get("status") != "passed":
+                label += " — " + reason
+            lines.append("   - 评估：" + label)
+            for record in item.get("evidence") or []:
+                title = _title(record.get("title")) or str(record.get("source_id") or "")
+                detail = "，".join(str(value) for value in (record.get("status"), record.get("time")) if value)
+                lines.append("   - 依据记录：" + str(record.get("source_id") or "")
+                             + "「" + title + "」" + (f"（{detail}）" if detail else ""))
+            for ref in item.get("community") or []:
+                url = _http_url(ref.get("url"))
+                title = _title(ref.get("title")) or "社区资料"
+                lines.append("   - 社区参考：" + (f"[{title}]({url})" if url else f"{title}（暂无来源链接）"))
+    community = advice.get("community") or {}
+    if community.get("status") in ("empty", "failed", "partial") and community.get("reason"):
+        lines.append("\n社区检索：" + _text(community["reason"]))
+    if advice.get("note"):
+        lines.append("\n说明：" + _text(advice["note"]))
+    return "\n".join(lines)
 
 
 def personal_sections(personal: dict, goal: dict, advice: dict) -> tuple[str, str]:

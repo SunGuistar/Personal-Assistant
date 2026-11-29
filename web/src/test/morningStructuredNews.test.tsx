@@ -29,6 +29,19 @@ it("新闻直接按结构化字段与ID渲染，不受AI前沿标题、模型引
   expect(screen.getByText("五、信息说明").closest("details")).not.toHaveAttribute("open");
 });
 
+it("同标题同链接的独立条目分别展示，无有效链接时提示暂无来源链接", () => {
+  const first = { id: 11, category: "domestic", title: "同一新闻", url: "https://example.com/same", summary: "摘要一", section_label: "" };
+  const second = { id: 12, category: "domestic", title: "同一新闻", url: "https://example.com/same", summary: "摘要二", section_label: "" };
+  const bare = { id: 13, category: "ai", title: "无链接资讯", url: "", summary: "可读摘要", section_label: "模型发布/更新" };
+  const newsContent = { version: 1, categories: { domestic: [first, second], international: [], ai: [bare] }, overview: [], errors: {} };
+  render(<MorningReportBody text={"# 今日晨报"} newsContent={newsContent} />);
+  const domestic = screen.getByRole("region", { name: "domestic资讯" });
+  expect(within(domestic).getAllByRole("link", { name: "同一新闻" })).toHaveLength(2);
+  const ai = screen.getByRole("region", { name: "ai资讯" });
+  expect(within(ai).getByText("无链接资讯")).toBeInTheDocument();
+  expect(within(ai).getByText("暂无来源链接")).toBeInTheDocument();
+});
+
 it("没有结构化字段的旧Markdown仍能识别AI前沿并显示类型", () => {
   render(<MorningReportBody text={"### AI 前沿\n- [AI标题](https://example.com/ai)"}
     newsSelection={{ ai: [{ title: "AI标题", url: "https://example.com/ai", section_label: "行业动态" }] }} />);

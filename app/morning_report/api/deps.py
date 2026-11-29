@@ -21,14 +21,3 @@ def get_mr_session(request: Request) -> Iterator[Session]:
         yield session
     finally:
         session.close()
-
-
-def get_hub_session(request: Request) -> Iterator[Session]:
-    """hub.db 只读访问会话（晨报模块只允许 SELECT，见 services/hub_readonly）。"""
-
-    factory = request.app.state.session_factory
-    session: Session = factory()
-    try:
-        yield session
-    finally:
-        session.close()

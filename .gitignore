@@ -1,5 +1,7 @@
 __pycache__
 .env
+/.agents/
+/skills-lock.json
 *.html
 !launcher/startup.html
 wechat-chat-summary

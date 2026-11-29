@@ -11,13 +11,19 @@ def test_editor_never_calls_llm_and_keeps_personal_and_action_fields():
     state = _initial()
     state.update(news_selection={"domestic": [{"id": 1}], "international": [{"id": 2}]},
         goal_result={"status": "failed", "error": "TypeError"},
-        advice_result={"status": "ok", "advices": [{"content": "检查方案", "basis": "已有待办", "next_step": "列出缺口", "priority": "今日优先"}]})
+        advice_result={"status": "ok", "advices": [{
+            "content": "检查方案", "destination": "daily_plan", "destination_label": "每日计划",
+            "basis": "已有待办", "next_step": "列出缺口", "priority": "今日优先",
+            "evidence": [{"source_id": "daily_tasks:2", "title": "未完成任务",
+                          "status": "未完成", "time": "2026-11-10"}],
+            "evaluation": {"status": "passed", "reason": ""}}]})
     deps = SimpleNamespace(cancel_token=None, progress=None, llm=Forbidden(), record=lambda *a: (_ for _ in ()).throw(AssertionError("unexpected token write")))
     draft = node_editor(state, deps)["draft"]
-    assert "### 昨日完成" not in draft and "**读论文**（事实完成）" in draft
-    assert "目标分析暂缺（TypeError）" in draft
-    assert "1. **检查方案**（今日优先）" in draft and "依据：已有待办" in draft and "下一步：列出缺口" in draft
-    assert "## 五、信息说明" in draft and "### AI" in draft
+    assert "我的昨日" not in draft
+    assert "1. **检查方案**（去向：每日计划）" in draft
+    assert "依据：已有待办" in draft and "下一步：列出缺口" in draft and "评估：通过" in draft
+    assert "依据记录：daily_tasks:2「未完成任务」（未完成，2026-11-10）" in draft
+    assert "## 四、信息说明" in draft and "### AI" in draft
 
 
 def test_goal_typeerror_can_be_reproduced_with_object_data_gaps(fclient):

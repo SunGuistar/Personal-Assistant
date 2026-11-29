@@ -83,14 +83,14 @@ def test_snapshot_covers_all_stages_and_groups(fclient):
         t.stage_completed("collect", summary="复用采集", status="skipped", reason="x")
         t.stage_started("editor")
         snap = progress_mod.snapshot(mr, rid, stall_seconds=99)
-    assert snap["total_count"] == 8  # 完整阶段列表，含未开始
+    assert snap["total_count"] == 9  # 完整阶段列表，含未开始
     statuses = {s["stage"]: s["status"] for s in snap["stages"]}
     assert statuses["collect"] == "skipped" and statuses["editor"] == "running"
     assert "quality_eval" not in statuses
     assert "fact_check" not in statuses
     groups = {s["stage"]: s["group"] for s in snap["stages"]}
     assert groups["goal_analysis"] is None
-    assert groups["advice"] is None  # 建议后置，不属于并行组
+    assert groups["advice"] is None and groups["evaluation"] is None  # 建议与评估后置，不属于并行组
     assert snap["stall_seconds"] == 99 and snap["server_now"]
     assert snap["done_count"] == 1
 
@@ -110,7 +110,7 @@ def test_legacy_fact_check_stage_is_preserved_but_hidden(fclient):
                         sort_order=9, status="success"))
         mr.commit()
         snap = progress_mod.snapshot(mr, rid)
-        assert snap["total_count"] == 8
+        assert snap["total_count"] == 9
         assert all(stage["stage"] != "fact_check" for stage in snap["stages"])
         assert mr.execute(select(RunStage).where(
             RunStage.run_id == rid, RunStage.stage == "fact_check")).scalar_one().status == "success"
@@ -176,7 +176,7 @@ def test_progress_api_snapshot_and_active(fclient):
     assert res.status_code == 200
     body = res.json()
     assert body["run"]["id"] == rid and body["seq"] > 0
-    assert len(body["stages"]) == 8
+    assert len(body["stages"]) == 9
     act = fclient.get("/api/morning/progress/active", params={"report_date": "2026-11-11"}).json()
     assert act["active"] is True and act["run"]["id"] == rid
     # 终态后 active=False
@@ -255,6 +255,41 @@ def test_interrupt_stale_stages(fclient):
         assert all(r.status == "interrupted" and "待确认" in (r.reason or "") for r in rows)
         # 幂等
         assert progress_mod.interrupt_stale_stages(mr) == 0
+
+
+@pytest.mark.parametrize("published_status", ["success", "degraded"])
+def test_restart_reconciles_runs_against_published_versions(fclient, published_status):
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+    from app.morning_report.models import ReportVersion
+
+    published_id = _run(fclient)
+    interrupted_ids = [_run(fclient, status) for status in ("pending", "running", "stopping")]
+    sections = {"advice": {"status": "failed"}} if published_status == "degraded" else {}
+    with fclient.app.state.mr_session_factory() as mr:
+        mr.add(ReportVersion(run_id=published_id, report_date="2026-11-11",
+                             status="published", sections=sections, content_md="已发布的原文"))
+        mr.commit()
+        ProgressTracker(mr, published_id).stage_started("publish")
+        ProgressTracker(mr, interrupted_ids[-1]).stage_started("editor")
+
+    with TestClient(create_app(fclient.app.state.settings, defer_modules=False)) as restarted:
+        published = restarted.get(f"/api/morning/progress?run_id={published_id}").json()
+        assert published["run"]["status"] == published_status
+        assert published["run"]["version_id"] == restarted.get("/api/morning/report").json()["id"]
+        assert published["stages"][-1]["status"] == "success"
+        assert restarted.get("/api/morning/report").json()["content_md"] == "已发布的原文"
+
+        for run_id in interrupted_ids:
+            progress = restarted.get(f"/api/morning/progress?run_id={run_id}").json()
+            assert progress["run"]["status"] == "interrupted"
+            assert progress["run"]["finished_at"] and "重启" in progress["run"]["error"]
+            assert progress["run"]["version_id"] is None and not progress["active"]
+            assert restarted.post(f"/api/morning/runs/{run_id}/stop").json()["status"] == "interrupted"
+        editor = next(stage for stage in progress["stages"] if stage["stage"] == "editor")
+        assert editor["status"] == "interrupted"
+        assert not restarted.get("/api/morning/progress/active?report_date=2026-11-11").json()["active"]
 
 
 def test_run_generate_writes_stage_flow(fclient):

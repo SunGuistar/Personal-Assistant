@@ -52,7 +52,12 @@ class LangChainSubagentRunner(SubagentRunner):
             extra_body={"enable_thinking": False, "response_format": {"type": "json_object"}},
         )
         from . import prompts
-        system = prompts.GOAL_SYSTEM if name == "goal_analysis" else prompts.ADVICE_SYSTEM
+        system = {
+            "goal_analysis": prompts.GOAL_SYSTEM,
+            "advice": prompts.ADVICE_SYSTEM,
+            "evaluation": prompts.EVALUATION_SYSTEM,
+            "correction": prompts.CORRECTION_SYSTEM,
+        }.get(name, prompts.ADVICE_SYSTEM)
         return create_agent(model, tools=tools, system_prompt=system)
 
     def run(self, name: str, prompt: str, tools: list) -> str:

@@ -77,7 +77,8 @@ function NewsMarkdown({ text, newsSelection, yesterdayContent, newsItems, pendin
     flush();
     const link = /\[([^\]]+)\]\(((?:[^()\s]|\([^()]*\))+)\)/.exec(bullet[1]);
     const overviewType = category === "overview" ? /【(国内新闻|国外新闻|AI新闻|技巧与观点)】\s*$/.exec(bullet[1]) : null;
-    const title = link ? `[${link[1]}](${link[2]})` : bullet[1].replace(overviewType?.[0] ?? /$^/, "");
+    const title = (link ? `[${link[1]}](${link[2]})` : bullet[1].replace(overviewType?.[0] ?? /$^/, ""))
+      .replace("（暂无来源链接）", "").trim();
     const body: string[] = [];
     const tail = link ? bullet[1].slice(link.index + link[0].length).replace(/^\*\*/, "").replace(overviewType?.[0] ?? /$^/, "").trim() : "";
     if (tail) body.push(tail);

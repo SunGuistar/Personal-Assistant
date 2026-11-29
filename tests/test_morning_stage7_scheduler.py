@@ -13,6 +13,30 @@ from app.morning_report.models import RunRecord
 from app.morning_report.services.scheduler import create_scheduler
 
 
+def test_application_never_arms_old_schedule(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app.config import Settings
+    from app.main import create_app
+    from app.morning_report import config
+    from app.morning_report.services import scheduler
+    from tests.conftest import _run_alembic_upgrade
+
+    def unexpected_scheduler(*args, **kwargs):
+        raise AssertionError("startup armed the retired 08:30 job")
+
+    monkeypatch.setattr(scheduler, "create_scheduler", unexpected_scheduler)
+    monkeypatch.setattr(config, "get_mr_settings", lambda: MRSettings(schedule_enabled=True))
+    settings = Settings(data_dir=tmp_path / "data")
+    _run_alembic_upgrade(settings.db_url)
+    app = create_app(settings, defer_modules=False)
+    with TestClient(app) as client:
+        response = client.get("/api/morning/status")
+        assert response.status_code == 200
+        assert response.json()["schedule_enabled"] is False
+        with app.state.mr_session_factory() as mr:
+            assert mr.scalars(select(RunRecord)).all() == []
+
+
 def test_daily_job_creates_then_skips(fclient):
     settings = MRSettings(schedule_enabled=True)
 

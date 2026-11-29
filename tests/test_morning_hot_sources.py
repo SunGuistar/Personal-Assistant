@@ -70,12 +70,12 @@ def test_featured_limits_and_fetches_detail_not_archive():
     assert sum(route.call_count for route in detail_routes) == 5
 
 
-def test_final_selection_is_limited_and_deduplicated():
+def test_final_selection_keeps_source_order_without_dedup():
     news = [{"id": i, "category": "domestic", "event_group_id": i // 2} for i in range(2, 32)]
     choice = {"domestic": [{"id": i} for i in range(2, 32)] + [{"id": 1000}], "international": []}
     result = _limit_selection(choice, news)
     assert len(result["domestic"]) == 10
-    assert [item["id"] for item in result["domestic"]] == list(range(2, 22, 2))
+    assert [item["id"] for item in result["domestic"]] == list(range(2, 12))
 
 
 def test_rank_failure_has_no_fallback_and_keeps_history(fclient, monkeypatch):
@@ -102,12 +102,20 @@ def test_rank_failure_has_no_fallback_and_keeps_history(fclient, monkeypatch):
         assert mr.execute(select(NewsItem).where(NewsItem.run_id == old.id)).scalar_one().title == "历史新闻"
 
 
-def test_event_merge_preserves_related_sources():
-    first = NewsCandidate("domestic", "重要政策公布", "摘要", "央视", "https://news.sina.com.cn/test", "2026-11-10T10:00:00+08:00", "sina_hot", {"selection_kind": "hot", "rank": 1})
-    second = NewsCandidate("domestic", "重要政策公布", "摘要", "中国新闻网", "https://www.chinanews.com.cn/test", first.published_at, "chinanews", {"selection_kind": "featured"})
-    rows, merged = news_pipeline._merge_candidates([first, second])
-    assert len(rows) == 1 and merged == 1
-    assert rows[0].raw["related_sources"][0]["source_name"] == "中国新闻网"
+def test_event_grouping_tags_without_merging_records(fclient):
+    """V3 只按标题相似度打组标，不删除或合并任何独立收录的资讯。"""
+
+    with fclient.app.state.mr_session_factory() as mr:
+        items = [
+            NewsItem(run_id=1, category="domestic", title="重要政策公布", source_url="https://example.com/a"),
+            NewsItem(run_id=1, category="domestic", title="重要政策公布", source_url="https://example.com/b"),
+        ]
+        mr.add_all(items)
+        mr.commit()
+        news_pipeline._group_events(mr, items)
+        mr.commit()
+        assert len(items) == 2
+        assert items[0].event_group_id == items[1].event_group_id is not None
 
 
 def test_time_window_uses_timezone_and_exclusive_end():

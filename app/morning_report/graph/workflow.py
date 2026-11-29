@@ -19,7 +19,7 @@ from urllib.parse import quote, urlsplit
 from langgraph.graph import END, StateGraph
 
 from ..services import stage_cache
-from ..services.cancel import check_cancel
+from ..services.cancel import GenerationCancelled, check_cancel
 from . import prompts
 
 logger = logging.getLogger(__name__)
@@ -76,13 +76,16 @@ class MRState(TypedDict, total=False):
     ai_daily: list[dict]        # 当期 AIHOT 日报完整条目（去重后、按 display_order；不参与模型筛选）
     news_errors: dict[str, str]
     coverage_notes: list[str]
+    evaluation_tier: str        # light/medium/heavy（受理时锁定）
     personal: dict              # hub 只读上下文
     news_selection: dict        # 资讯分析输出（缓存）
     personal_summary: str       # 个人分析输出（缓存）
     goal_result: dict
-    advice_result: dict         # {status: ok/failed/no_advice, advices}
+    advice_result: dict         # {status: ok/failed/no_advice, advices, reason_kind}
+    evaluation_result: dict     # {status: ok/failed/skipped, tier, evaluations, results}
     draft: str                  # 主编正文 Markdown
     publish: dict               # {version_id, version_no, is_primary}
+    unpublished_reason: str     # 无可发布内容时的原因
     degraded: list[str]
     status: str                 # running/success/failed/blocked
     error: str
@@ -126,13 +129,13 @@ def _safe_url(url) -> str:
 
 
 def assemble_ai_list(items: list[dict]) -> str:
-    """把当期 AIHOT 日报条目组装为 Markdown 列表（全部去重后标题+链接，顺序=日报展示顺序）。"""
+    """把当期 AIHOT 日报条目组装为 Markdown 列表（不去重，顺序=日报展示顺序）。"""
 
     lines = []
     for it in items:
         title = _md_escape_title(str(it.get("title") or "").strip()) or "（无标题）"
         url = _safe_url(it.get("url") or it.get("source_url") or "")
-        lines.append(f"- [{title}]({url})" if url else f"- {title}")
+        lines.append(f"- [{title}]({url})" if url else f"- {title}（暂无来源链接）")
     return "\n".join(lines) if lines else "（本期 AIHOT 日报不可用或无条目，AI 资讯列表缺失）"
 
 
@@ -176,23 +179,13 @@ def inject_ai_list(draft: str, block: str) -> tuple[str, bool]:
 # ---------- 节点 ----------
 
 def _limit_selection(selection: dict, news: list[dict]) -> dict:
+    """V3 不去重：按来源顺序保留前 10 条，同标题或同链接的独立条目分别保留。"""
+
     output = dict(selection)
     for category in ("domestic", "international"):
         pool = {n["id"]: n for n in news if n["category"] == category}
-        seen = set()
-        chosen = []
-        for item in selection.get(category, []):
-            if not isinstance(item, dict) or item.get("id") not in pool:
-                continue
-            source = pool[item["id"]]
-            key = (("group", source["event_group_id"]) if source.get("event_group_id") is not None
-                   else ("item", source["id"]))
-            if key in seen:
-                continue
-            seen.add(key)
-            chosen.append(item)
-            if len(chosen) == 10:
-                break
+        chosen = [item for item in selection.get(category, [])
+                  if isinstance(item, dict) and item.get("id") in pool][:10]
         output[category] = chosen
     return output
 
@@ -219,11 +212,16 @@ def node_personal_analysis(state: MRState, deps: WorkflowDeps) -> dict:
     deps.progress and deps.progress.stage_started("personal_analysis")
     p = state["personal"]
     counts = {key: len(value) for key, value in p.items() if isinstance(value, list)}
+    reuse = (p.get("source_meta") or {}).get("reuse") or {}
+    reused, reread = reuse.get("reused") or [], reuse.get("reread") or []
     summary = (f"系统取得窗口内完成任务 {counts.get('daily_done', 0)} 条、昨日未完成 {counts.get('yesterday_pending', 0)} 条、"
                f"今日待办 {counts.get('today_pending', 0)} 条。未记录不能推断为未发生或没有进展。")
+    if reused or reread:
+        summary += f" 本次复用 {len(reused)} 类个人记录，重读 {len(reread)} 类。"
     deps.progress and deps.progress.stage_completed("personal_analysis", summary="个人上下文准备完成",
         data={"counts": counts, "source_id": p.get("source_meta", {}).get("source_id"),
-              "source_status": p.get("source_meta", {}).get("status", "injected")})
+              "source_status": p.get("source_meta", {}).get("status", "injected"),
+              "reused_categories": reused, "reread_categories": reread})
     return {"personal_summary": summary}
 
 
@@ -231,8 +229,20 @@ def _decision_context(state):
     personal = dict(state.get("personal", {}))
     if "source_meta" in personal:
         personal["source_meta"] = {k: v for k, v in personal["source_meta"].items() if k != "database_path"}
+    from ..services.personal_conflicts import detect
     return {"personal": personal, "goal_analysis": state.get("goal_result"),
+            "conflicts": detect(personal),
             "window_start": state["window_start"], "window_end": state["window_end"]}
+
+
+def _advice_context(state):
+    """建议可见的冻结输入：个人记录、冲突、已采集标题与已检索社区资料。"""
+
+    context = _decision_context(state)
+    context["news_titles"] = [n.get("title") for n in (state.get("news") or [])][:20]
+    context["ai_news_titles"] = [n.get("title") for n in (state.get("ai_daily") or [])][:10]
+    context["community"] = state.get("community") or {}
+    return context
 
 
 def _evidence(state, deps, stage):
@@ -309,53 +319,269 @@ def node_goal_analysis(state: MRState, deps: WorkflowDeps) -> dict:
     return {"goal_result": result}
 
 
+ADVICE_DESTINATIONS = {"daily_plan": "每日计划", "long_term_plan": "长期计划", "memo": "随手备忘"}
+ADVICE_PRIORITY_ORDER = {"今日优先": 0, "近期推进": 1, "长期关注": 2}
+ADVICE_LIMIT = 3
+PERSONAL_PREFIXES = ("daily_tasks:", "long_term_plans:", "important_infos:", "memos:")
+EVALUATION_STATUSES = ("passed", "fact_error", "not_passed")
+TIER_BASE_COUNT = {"light": 1, "medium": 5, "heavy": 10}
+MAX_FACT_ERROR_EXTRA = 3
+MAX_TOTAL_EVALUATIONS = 15
+
+
+def _advice_evidence(records: dict, refs: list[str]) -> list[dict]:
+    """生成当时的最小依据快照；发布后源记录变化不影响历史版本。"""
+
+    snapshot = []
+    for ref in refs:
+        record = records.get(ref) or {}
+        if record.get("done") is True:
+            status = "已完成"
+        elif record.get("done") is False:
+            status = "未完成"
+        else:
+            status = str(record.get("status") or "")
+        snapshot.append({
+            "source_id": ref,
+            "title": str(record.get("title") or record.get("content") or "").strip()[:120],
+            "status": status,
+            "time": record.get("completed_at") or record.get("task_date") or record.get("target_date"),
+        })
+    return snapshot
+
+
+def _advice_reason_kind(personal: dict, *, failed: bool, rejected: int) -> str | None:
+    if failed or rejected:
+        return "analysis_failed"
+    meta = personal.get("source_meta") or {}
+    if meta.get("status") in ("failed", "empty") or meta.get("missing_tables"):
+        return "data_gap"
+    return "insufficient_evidence"
+
+
+def _validate_advices(raw_advices, records: dict,
+                      community_items: list[dict] | None = None) -> tuple[list[dict], int]:
+    """校验候选建议：去向、优先级、个人依据、证据、社区引用与完成状态；最多保留三条。"""
+
+    if not isinstance(raw_advices, list):
+        return [], 1
+    personal_ids = {key for key in records if key.startswith(PERSONAL_PREFIXES)}
+    community_index = {item.get("id"): item for item in (community_items or [])}
+    kept, rejected, seen = [], 0, set()
+    for order, item in enumerate(raw_advices):
+        if not isinstance(item, dict):
+            rejected += 1
+            continue
+        refs = item.get("personal_refs") or []
+        evidence_ids = item.get("evidence_ids") or []
+        community_refs = item.get("community_refs") or []
+        valid = (
+            isinstance(item.get("content"), str) and item["content"].strip()
+            and isinstance(item.get("basis"), str) and item["basis"].strip()
+            and isinstance(item.get("next_step"), str) and item["next_step"].strip()
+            and item.get("destination") in ADVICE_DESTINATIONS
+            and item.get("priority") in ADVICE_PRIORITY_ORDER
+            and isinstance(refs, list) and refs
+            and all(ref in personal_ids for ref in refs)
+            and isinstance(evidence_ids, list) and evidence_ids
+            and all(ref in records for ref in evidence_ids)
+            and isinstance(community_refs, list)
+            and all(ref in community_index for ref in community_refs)
+        )
+        if not valid:
+            rejected += 1
+            continue
+        key = (item["destination"], re.sub(r"\s+", "", item["next_step"]).casefold())
+        if key in seen:
+            rejected += 1
+            continue
+        if all(records[ref].get("done") or records[ref].get("status") == "completed" for ref in refs):
+            rejected += 1
+            continue
+        seen.add(key)
+        item["estimated_time"] = item.get("estimated_time") if item.get("time_basis") else None
+        item["expected_value"] = item.get("expected_value") if item.get("value_basis") else None
+        item["destination_label"] = ADVICE_DESTINATIONS[item["destination"]]
+        item["evidence"] = _advice_evidence(records, evidence_ids)
+        item["community"] = [dict(community_index[ref]) for ref in community_refs]
+        item["_order"] = order
+        kept.append(item)
+    kept.sort(key=lambda item: (ADVICE_PRIORITY_ORDER[item["priority"]], item["_order"]))
+    for item in kept:
+        item.pop("_order", None)
+    rejected += max(0, len(kept) - ADVICE_LIMIT)
+    return kept[:ADVICE_LIMIT], rejected
+
+
 def node_advice(state: MRState, deps: WorkflowDeps) -> dict:
     check_cancel(deps.cancel_token)
     deps.progress and deps.progress.stage_started("advice")
     try:
         content = deps.subagents.run("advice", prompts.ADVICE.format(
-            context=json.dumps(_decision_context(state), ensure_ascii=False)), tools=_agent_tools(deps, "advice"))
+            context=json.dumps(_advice_context(state), ensure_ascii=False)), tools=_agent_tools(deps, "advice"))
         data = _json_of(content)
         records = _evidence(state, deps, "advice")
-        personal_ids = {key for key in records if key.startswith(("daily_tasks:", "long_term_plans:", "important_infos:", "memos:"))}
-        kept, rejected, seen = [], 0, set()
-        for item in data.get("advices", []):
-            refs = item.get("personal_refs") or []
-            evidence = item.get("evidence_ids") or []
-            if (not item.get("content") or not item.get("basis") or not item.get("next_step") or not refs or
-                any(ref not in personal_ids for ref in refs) or not evidence or any(ref not in records for ref in evidence) or
-                item.get("priority") not in ("今日优先", "近期推进", "长期关注")):
-                rejected += 1
-                continue
-            key = (tuple(sorted(refs)), re.sub(r"\s+", "", item["next_step"]).casefold())
-            if key in seen:
-                rejected += 1
-                continue
-            seen.add(key)
-            if all(records[ref].get("done") or records[ref].get("status") == "completed" for ref in refs):
-                rejected += 1
-                continue
-            item["estimated_time"] = item.get("estimated_time") if item.get("time_basis") else None
-            item["expected_value"] = item.get("expected_value") if item.get("value_basis") else None
-            kept.append(item)
-        result = {"status": "ok", "advices": kept[:1], "note": data.get("note", ""), "rejected_count": rejected + max(0, len(kept) - 1)}
+        raw_advices = data.get("advices")
+        if not isinstance(raw_advices, list):
+            raise ValueError("invalid advice schema")
+        community = state.get("community") or {}
+        kept, rejected = _validate_advices(raw_advices, records, community.get("results") or [])
+        result = {"status": "ok", "advices": kept, "note": str(data.get("note") or ""),
+                  "rejected_count": rejected, "reason_kind": None, "community": community}
+        if not kept:
+            result["reason_kind"] = _advice_reason_kind(
+                state.get("personal", {}), failed=False, rejected=rejected)
         if rejected:
-            result["note"] += "；部分候选缺少有效个人依据或已完成，未作为行动建议发布"
+            result["note"] += "；部分候选缺少有效去向、个人依据或已完成，未作为行动建议发布"
     except Exception as exc:
         from ..services.cancel import GenerationCancelled
         if isinstance(exc, GenerationCancelled):
             raise
-        result = {"status": "failed", "advices": [], "note": "行动建议生成失败，未编造建议", "error": _subagent_error_summary(exc)}
+        result = {"status": "failed", "advices": [], "note": "行动建议生成失败，未编造建议",
+                  "error": _subagent_error_summary(exc), "rejected_count": 0,
+                  "reason_kind": "analysis_failed"}
     deps.progress and deps.progress.stage_completed("advice", status="success" if result["status"] == "ok" else "failed",
         summary=f"有效行动建议 {len(result['advices'])} 条" if result["status"] == "ok" else "建议分析失败，已明确降级",
         reason=result.get("error", ""),
         data={"advice_count": len(result["advices"]), "rejected_count": result.get("rejected_count", 0),
+              "reason_kind": result.get("reason_kind"),
+              "community_status": (state.get("community") or {}).get("status"),
+              "community_refs": sum(len(item.get("community") or []) for item in result["advices"]),
               "tool_calls": getattr(deps.subagents, "last_tool_calls", {}).get("advice", 0)})
     return {"advice_result": result}
 
 
+def _evaluation_verdicts(value: dict, count: int) -> list[dict]:
+    rows = value.get("results") if isinstance(value, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("invalid evaluation schema")
+    seen: dict[int, dict] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("invalid evaluation item")
+        index = row.get("index")
+        status = row.get("status")
+        reason = row.get("reason", "")
+        if (not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < count
+                or status not in EVALUATION_STATUSES or not isinstance(reason, str)):
+            raise ValueError("invalid evaluation item")
+        seen[index] = {"status": status, "reason": reason.strip()[:300]}
+    return [seen.get(i, {"status": "not_passed", "reason": "评估未返回该项结论"}) for i in range(count)]
+
+
+def _evaluation_payload(state: MRState, advices: list[dict]) -> dict:
+    context = _decision_context(state)
+    community = state.get("community") or {}
+    return {
+        "personal": context["personal"],
+        "conflicts": context["conflicts"],
+        "news_titles": [n.get("title") for n in (state.get("news") or [])][:20]
+        + [n.get("title") for n in (state.get("ai_daily") or [])][:10],
+        "community": community,
+        "advices": [{
+            "index": index, "content": item.get("content"),
+            "destination": item.get("destination"), "basis": item.get("basis"),
+            "next_step": item.get("next_step"), "priority": item.get("priority"),
+            "evidence": item.get("evidence"), "community": item.get("community") or [],
+        } for index, item in enumerate(advices)],
+    }
+
+
+def _evaluate_once(deps: WorkflowDeps, state: MRState, advices: list[dict]) -> list[dict]:
+    content = deps.subagents.run("evaluation", prompts.EVALUATION.format(
+        context=json.dumps(_evaluation_payload(state, advices), ensure_ascii=False)), tools=[])
+    return _evaluation_verdicts(_json_of(content), len(advices))
+
+
+def _correction_payload(state: MRState, advices: list[dict]) -> dict:
+    payload = _evaluation_payload(state, advices)
+    payload["candidates"] = payload.pop("advices")
+    return payload
+
+
+def _correct_advices(deps: WorkflowDeps, state: MRState, records: dict,
+                     advices: list[dict], fact_errors: list[tuple[int, str]]) -> list[dict] | None:
+    payload = _correction_payload(state, advices)
+    payload["fact_errors"] = [{"index": index, "reason": reason} for index, reason in fact_errors]
+    content = deps.subagents.run("correction", prompts.CORRECTION.format(
+        context=json.dumps(payload, ensure_ascii=False)), tools=[])
+    community = state.get("community") or {}
+    corrected, rejected = _validate_advices(_json_of(content).get("advices"), records,
+                                            community.get("results") or [])
+    if rejected or len(corrected) != len(advices):
+        return None
+    return corrected
+
+
+def node_evaluate(state: MRState, deps: WorkflowDeps) -> dict:
+    """按档位执行整组评估；事实错误触发修正与追加评估，逐条给出最终结论。"""
+
+    check_cancel(deps.cancel_token)
+    deps.progress and deps.progress.stage_started("evaluation")
+    advice = dict(state.get("advice_result") or {})
+    advices = list(advice.get("advices") or [])
+    tier = state.get("evaluation_tier") or "light"
+    base_count = TIER_BASE_COUNT.get(tier, TIER_BASE_COUNT["light"])
+    if not advices:
+        deps.progress and deps.progress.stage_completed(
+            "evaluation", status="skipped", reason="本轮没有候选建议",
+            summary=f"无候选建议，跳过评估（档位 {tier}）")
+        return {"evaluation_result": {"status": "skipped", "tier": tier,
+                                      "base_count": base_count, "results": []},
+                "advice_result": {**advice, "advices": []}}
+
+    records = _evidence(state, deps, "advice")
+    current = advices
+    verdicts = [{"status": "not_passed", "reason": "未取得评估结论"} for _ in current]
+    base_remaining, extras, evaluations, corrections = base_count, 0, 0, 0
+    rounds: list[dict] = []
+    status, error = "ok", None
+    try:
+        while evaluations < MAX_TOTAL_EVALUATIONS:
+            fact_errors = [(index, row["reason"]) for index, row in enumerate(verdicts)
+                           if row["status"] == "fact_error"]
+            if fact_errors and extras < MAX_FACT_ERROR_EXTRA:
+                corrected = _correct_advices(deps, state, records, current, fact_errors)
+                if corrected is None:
+                    break  # 修正不可用：保留当前候选与事实错误结论
+                current = corrected
+                corrections += 1
+                extras += 1
+                kind = "fact_error_extra"
+            elif base_remaining > 0:
+                base_remaining -= 1
+                kind = "base"
+            else:
+                break
+            evaluations += 1
+            verdicts = _evaluate_once(deps, state, current)
+            rounds.append({"kind": kind, "results": verdicts})
+    except Exception as exc:
+        from ..services.cancel import GenerationCancelled
+        if isinstance(exc, GenerationCancelled):
+            raise
+        status, error = "failed", _subagent_error_summary(exc)
+        verdicts = [{"status": "not_passed", "reason": "评估失败，未取得通过结论"} for _ in current]
+    for item, verdict in zip(current, verdicts):
+        item["evaluation"] = verdict
+    counts = {name: sum(1 for row in verdicts if row["status"] == name) for name in EVALUATION_STATUSES}
+    tier_label = {"light": "轻", "medium": "中", "heavy": "重"}.get(tier, "轻")
+    deps.progress and deps.progress.stage_completed(
+        "evaluation", status="success" if status == "ok" else "failed",
+        summary=(f"评估档位{tier_label}：{evaluations} 次，通过 {counts['passed']}，事实错误 {counts['fact_error']}，"
+                 f"未取得结论 {counts['not_passed']}") if status == "ok" else "评估失败，候选标为未取得通过结论",
+        reason=error or "", data={"tier": tier, "base_count": base_count,
+                                  "evaluations": evaluations, "extras": extras,
+                                  "corrections": corrections, "counts": counts})
+    return {"evaluation_result": {"status": status, "tier": tier, "base_count": base_count,
+                                  "evaluations": evaluations, "extras": extras,
+                                  "corrections": corrections, "results": verdicts,
+                                  "rounds": rounds, "error": error},
+            "advice_result": {**advice, "advices": current}}
+
+
 def _selected_with_urls(state: MRState, cat: str) -> list[dict]:
-    """把资讯分析选中的条目补上 summary 与 source_url（主编只能用材料内链接）。"""
+    """把资讯分析选中的条目补上 summary、source_url 与来源名称（只能使用材料内链接）。"""
 
     sel = state["news_selection"].get(cat) or []
     by_id = {n["id"]: n for n in state["news"]}
@@ -366,6 +592,7 @@ def _selected_with_urls(state: MRState, cat: str) -> list[dict]:
             "title": item.get("title") or src_news.get("title"),
             "summary": src_news.get("summary", ""),
             "url": src_news.get("source_url", ""),
+            "source_name": src_news.get("source_name", ""),
             "why": item.get("why", ""),
             "value": item.get("value", ""),
         })
@@ -384,7 +611,9 @@ def _source_news_block(state, category):
         summary = source.get("summary") or "（来源未提供可用摘要，未补写）"
         if len(summary) > 240:
             summary = summary[:240] + "…（来源摘录）"
-        lines.append(f"- **[{title}]({link})**\n  {summary}\n  发布时间：{source.get('published_at') or '未知'} · 来源：中国新闻网")
+        head = f"- **[{title}]({link})**" if link else f"- **{title}**（暂无来源链接）"
+        source_name = source.get("source_name") or "中国新闻网"
+        lines.append(f"{head}\n  {summary}\n  来源：{source_name}")
     error = state.get("news_errors", {}).get(category)
     if error:
         lines.insert(0, "资讯暂缺：" + error)
@@ -420,15 +649,10 @@ def assemble_overview(state: MRState) -> str:
     chosen.extend((item, "技巧与观点") for item in daily
                   if item.get("section_label") in ("技巧与观点", "讨论与观点"))
     lines = []
-    seen = set()
     for item, label in chosen:
         url = _safe_url(item.get("url") or item.get("source_url") or "")
-        key = (url or str(item.get("id") or item.get("title")), label)
-        if key in seen:
-            continue
-        seen.add(key)
         title = _md_escape_title(str(item.get("title") or "（无标题）"))
-        title = f"[{title}]({url})" if url else title
+        title = f"[{title}]({url})" if url else f"{title}（暂无来源链接）"
         summary = str(item.get("summary") or "暂无来源摘要").strip().replace("\n", " ").replace("\r", " ")
         lines.append(f"- {title}【{label}】\n  {summary}")
     return "\n\n".join(lines) or "（本期暂无可用速览资讯）"
@@ -451,11 +675,8 @@ def inject_overview(draft: str, block: str) -> str:
 def node_editor(state: MRState, deps: WorkflowDeps) -> dict:
     check_cancel(deps.cancel_token)
     deps.progress and deps.progress.stage_started("editor")
-    from ..services.report_assembly import personal_sections
-    goal = state.get("goal_result", {})
-    if state.get("yesterday_content"):
-        goal = {"status": "ok", "analysis": {"yesterday_report": state["yesterday_content"]}}
-    yesterday, advice = personal_sections(state.get("personal", {}), goal, state.get("advice_result", {}))
+    from ..services.report_assembly import advice_section
+    advice = advice_section(state.get("advice_result", {}))
     ai_block = assemble_ai_list(state.get("ai_daily", []))
     if state.get("news_errors", {}).get("ai"):
         ai_block = "资讯暂缺：" + state["news_errors"]["ai"] + ("\n\n" + ai_block if state.get("ai_daily") else "")
@@ -469,7 +690,7 @@ def node_editor(state: MRState, deps: WorkflowDeps) -> dict:
         "## 一、开篇速览", assemble_overview(state),
         "## 二、重要资讯", "### 国内", _source_news_block(state, "domestic"),
         "### 国际", _source_news_block(state, "international"), "### AI", ai_block,
-        "## 三、我的昨日", yesterday, "## 四、今日建议", advice, "## 五、信息说明", information,
+        "## 三、今日建议", advice, "## 四、信息说明", information,
     ])
     deps.progress and deps.progress.stage_completed(
         "editor", summary=f"程序组装正文 {len(draft)} 字，不调用模型",
@@ -477,17 +698,77 @@ def node_editor(state: MRState, deps: WorkflowDeps) -> dict:
     return {"draft": draft}
 
 
+def _readable_news_count(state: MRState) -> int:
+    """可读资讯条数：有非空标题的已选国内/国际条目与当期 AI 日报条目。"""
+
+    pool = {item["id"]: item for item in (state.get("news") or [])}
+    count = 0
+    for category in ("domestic", "international"):
+        for item in (state.get("news_selection") or {}).get(category) or []:
+            if not isinstance(item, dict):
+                continue
+            title = item.get("title") or (pool.get(item.get("id")) or {}).get("title") or ""
+            if str(title).strip():
+                count += 1
+    count += sum(1 for item in state.get("ai_daily") or []
+                 if str((item or {}).get("title") or "").strip())
+    return count
+
+
+def _unpublished_reason(state: MRState) -> str:
+    """未发布原因：优先给出资讯缺口与建议失败，非敏感摘要。"""
+
+    parts = []
+    errors = state.get("news_errors") or {}
+    if errors:
+        parts.append("资讯缺口：" + "；".join(str(value) for value in errors.values()))
+    advice = state.get("advice_result") or {}
+    if advice.get("status") == "failed":
+        parts.append("建议分析失败")
+    elif not advice.get("advices"):
+        parts.append("没有可发布的建议")
+    return "未发布：" + ("；".join(parts) or "暂无可发布内容")
+
+
 def node_publish(state: MRState, deps: WorkflowDeps) -> dict:
     check_cancel(deps.cancel_token)
     deps.progress and deps.progress.stage_started("publish")
     from sqlalchemy import func as sqla_func
     from sqlalchemy import select as sqla_select
+    from sqlalchemy import update
 
-    from ..models import ReportVersion
+    from ..models import ReportVersion, RunRecord, RunStage
+    from ..services.progress import PUBLISHABLE_RUN_STATUS, _now, complete_publication_stage
     from ..services.report_news_content import build_news_content
-    from ..services.report_assembly import build_yesterday
 
+    degraded = (
+        state.get("coverage_notes")
+        or state.get("personal", {}).get("source_meta", {}).get("status") in ("failed", "empty")
+        or any(state[key].get("status") == "failed" for key in ("goal_result", "advice_result"))
+        or (state.get("evaluation_result") or {}).get("status") == "failed"
+    )
+    status = "degraded" if degraded and state.get("generation_mode") != "reassemble" else "success"
+    finished_at = _now()
     with deps.mr_session_factory() as mr:
+        # 先争用同一条运行记录的写事务。停止和正式发布只能有一方先提交。
+        claimed = mr.execute(update(RunRecord).where(
+            RunRecord.id == state["run_id"], RunRecord.status.in_(PUBLISHABLE_RUN_STATUS),
+        ).values(status=status, finished_at=finished_at, snapshot_id=state["snapshot_id"]))
+        if not claimed.rowcount and (deps.progress is not None or mr.get(RunRecord, state["run_id"]) is not None):
+            raise GenerationCancelled()
+        advice = state.get("advice_result") or {}
+        if _readable_news_count(state) == 0 and not (advice.get("advices") or []):
+            reason = _unpublished_reason(state)
+            stage = mr.scalar(sqla_select(RunStage).where(
+                RunStage.run_id == state["run_id"], RunStage.stage == "publish"))
+            if stage is not None:
+                stage.status = "skipped"
+                stage.summary = "未发布：暂无可发布内容"
+                stage.reason = reason
+                stage.finished_at = stage.last_event_at = finished_at
+                stage.data = {**(stage.data or {}), "published": False, "reason": reason}
+            mr.commit()
+            return {"publish": {}, "status": status, "unpublished_reason": reason}
         existing = mr.execute(
             sqla_select(sqla_func.max(ReportVersion.version_no))
             .where(ReportVersion.report_date == state["report_date"])
@@ -506,13 +787,15 @@ def node_publish(state: MRState, deps: WorkflowDeps) -> dict:
                 "news_selection": state["news_selection"],
                 "news_content": build_news_content(state["news_selection"],
                     state.get("news", []) + state.get("ai_daily", []), state.get("news_errors", {})),
-                "yesterday_content": state.get("yesterday_content") or build_yesterday(state.get("personal", {}), state.get("goal_result", {})),
+                **({"yesterday_content": state["yesterday_content"]}
+                   if state.get("yesterday_content") is not None else {}),
                 "assembly_input": {key: state.get(key, [] if key in ("news", "ai_daily", "coverage_notes") else {})
                     for key in ("news", "ai_daily", "coverage_notes", "news_errors")},
                 "assembly_personal": {"daily_done": state.get("personal", {}).get("daily_done", [])},
                 "personal_summary": state.get("personal_summary", ""),
                 "goal": state["goal_result"],
                 "advice": state["advice_result"],
+                "evaluation": state.get("evaluation_result", {}),
             },
             content_md=state["draft"],
             window_start=state["window_start"], window_end=state["window_end"],
@@ -521,9 +804,18 @@ def node_publish(state: MRState, deps: WorkflowDeps) -> dict:
         )
         mr.add(ver)
         mr.flush()
+        if claimed.rowcount:
+            details = complete_publication_stage(mr, ver, finished_at)
+            collect_stage = mr.scalar(sqla_select(RunStage).where(
+                RunStage.run_id == ver.run_id, RunStage.stage == "collect"))
+            if collect_stage is not None and state.get("generation_mode") != "reassemble":
+                collect_stage.data = {**(collect_stage.data or {}), "selected_by_category": {
+                    category: len(state["news_selection"].get(category, []))
+                    for category in ("domestic", "international", "ai")}}
+        else:  # 独立工作流调用没有配套的任务记录。
+            details = {"version_id": ver.id, "version_no": ver.version_no, "is_primary": ver.is_primary}
         mr.commit()
-        return {"publish": {"version_id": ver.id, "version_no": ver.version_no,
-                            "is_primary": ver.is_primary}}
+        return {"publish": details, "status": status}
 
 
 # ---------- 图装配 ----------
@@ -534,6 +826,7 @@ def build_workflow(deps: WorkflowDeps):
     g.add_node("personal_analysis", _async(node_personal_analysis, deps))
     g.add_node("goal_analysis", _async(node_goal_analysis, deps))
     g.add_node("advice", _async(node_advice, deps))
+    g.add_node("evaluate", _async(node_evaluate, deps))
     g.add_node("editor", _async(node_editor, deps))
     g.add_node("publish", _async(node_publish, deps))
 
@@ -541,7 +834,8 @@ def build_workflow(deps: WorkflowDeps):
     g.add_edge("info_analysis", "personal_analysis")
     g.add_edge("personal_analysis", "goal_analysis")
     g.add_edge("goal_analysis", "advice")
-    g.add_edge("advice", "editor")
+    g.add_edge("advice", "evaluate")
+    g.add_edge("evaluate", "editor")
     g.add_edge("editor", "publish")
     g.add_edge("publish", END)
     return g

@@ -33,13 +33,3 @@ class LogOut(BaseModel):
     level: str
     message: str
     detail: dict | None
-
-
-class PersonalContextOut(BaseModel):
-    window_start: str
-    window_end: str
-    daily_done: list[dict]
-    daily_pending: list[dict]
-    longterm_highlight: list[dict]
-    longterm_active: list[dict]
-    important_infos: list[dict]
