@@ -122,6 +122,33 @@ def _stamp(value):
         return None
 
 
+def decision_personal(personal: dict, window_start: str, window_end: str) -> dict:
+    """模型与证据校验共用的本轮个人记录范围。"""
+    start, end = _stamp(window_start), _stamp(window_end)
+    task_days = {start.date().isoformat(), end.date().isoformat()}
+
+    def in_window(value):
+        stamp = _stamp(value)
+        return stamp is not None and start <= stamp < end
+
+    keys = ("longterm_highlight", "longterm_active", "longterm_on_hold",
+            "important_infos", "memos")
+    scoped = {key: personal[key] for key in keys if key in personal}
+    scoped["daily_done"] = [r for r in personal.get("daily_done", [])
+                           if in_window(r.get("completed_at"))]
+    for key in ("daily_pending", "yesterday_pending", "today_pending"):
+        scoped[key] = [r for r in personal.get(key, [])
+                       if r.get("task_date") in task_days]
+    scoped["books"] = [r for r in personal.get("books", [])
+                       if r.get("status") in ("todo", "reading")
+                       or in_window(r.get("recorded_at") or r.get("updated_at"))]
+    scoped["book_notes"] = [r for r in personal.get("book_notes", [])
+                            if in_window(r.get("recorded_at") or r.get("created_at"))]
+    meta = personal.get("source_meta") or {}
+    scoped["source_meta"] = {key: meta[key] for key in ("status", "missing_tables") if key in meta}
+    return scoped
+
+
 CONTEXT_TABLES = ("daily_tasks", "long_term_plans", "important_infos", "memos", "books", "book_notes")
 
 

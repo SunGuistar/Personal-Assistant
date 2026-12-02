@@ -7,6 +7,7 @@ from app.morning_report.api import report
 from app.morning_report.adapters import aihot, chinanews, NewsCandidate
 from app.morning_report.models import NewsItem, ReportVersion, RunLog, RunRecord
 from app.morning_report.services import news_pipeline, report_service
+from app.morning_report.services import hub_readonly
 from tests.test_morning_stage4_graph import _deps
 
 
@@ -35,6 +36,60 @@ def test_manual_request_freezes_date_and_window(fclient, monkeypatch, accepted_a
         assert run.created_at == accepted_at.isoformat()
         assert run.window_start == "2026-11-23T00:00:00+08:00"
         assert run.window_end == "2026-11-24T00:00:00+08:00"
+
+
+@pytest.mark.parametrize("has_news", [True, False])
+def test_news_only_request_skips_personal_data_and_agent(fclient, monkeypatch, accepted_at, has_news):
+    commands = []
+    runner = fclient.app.state.mr_runner
+
+    def submit(kind, run_id, callback):
+        commands.append(callback)
+        return True
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("news-only generation accessed personal data or an agent")
+
+    def fetch_ranked(category, *args, **kwargs):
+        if not has_news:
+            return []
+        return [NewsCandidate(category, f"{category} 要闻", "摘要", "中新网",
+                              f"https://example.com/{category}", None, "chinanews", {"rank": 1})]
+
+    monkeypatch.setattr(runner, "submit", submit)
+    monkeypatch.setattr(report_service, "_beijing_today", lambda: accepted_at.date().isoformat())
+    monkeypatch.setattr(report_service, "LangChainSubagentRunner", forbidden)
+    monkeypatch.setattr(hub_readonly, "load_readonly_context_incremental", forbidden)
+    monkeypatch.setattr(chinanews, "fetch_hot_ranked", fetch_ranked)
+    monkeypatch.setattr(aihot, "fetch_daily", lambda day: [])
+
+    response = fclient.post("/api/morning/regenerate", json={"skip_agent": True, "client_request_id": "news"})
+    assert response.status_code == 202
+    run_id = response.json()["run_id"]
+    replay = fclient.post("/api/morning/regenerate", json={"client_request_id": "news"})
+    assert replay.json()["run_id"] == run_id
+    assert len(commands) == 1
+    with fclient.app.state.mr_session_factory() as session:
+        commands[0](session, run_id)
+
+    snapshot = fclient.get(f"/api/morning/progress?run_id={run_id}").json()
+    stages = {row["stage"]: row for row in snapshot["stages"]}
+    for stage in ("personal_analysis", "advice", "evaluation"):
+        assert stages[stage]["status"] == "skipped"
+        assert stages[stage]["reason"] == "本次仅采集新闻"
+    assert fclient.get(f"/api/morning/usage?run_id={run_id}").json()["totals"]["calls"] == 0
+
+    result = fclient.get("/api/morning/report?scope=today").json()
+    if has_news:
+        assert result["generation_mode"] == "news_only"
+        assert "domestic 要闻" in result["content_md"]
+        assert "今日建议" not in result["content_md"]
+        assert "advice" not in result["sections"]
+        assert result["sections"]["news_content"]["categories"]["domestic"]
+    else:
+        assert result is None
+        assert snapshot["run"]["unpublished_reason"].startswith("未发布：资讯缺口")
+        assert "建议" not in snapshot["run"]["unpublished_reason"]
 
 
 @pytest.mark.parametrize("date", ["", "20261124", "2026-11-23", "2026-11-25", "2026-11-31"])

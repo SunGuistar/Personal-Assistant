@@ -204,6 +204,27 @@ describe("MorningReportPage", () => {
     expect(select).toHaveValue("medium");
   });
 
+  it("仅采集新闻默认关闭，启用后禁用评估档位并提交跳过 Agent", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const base = makeFetchMock();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "/api/morning/regenerate") {
+        bodies.push(JSON.parse(String(init?.body)));
+        return Response.json({ run_id: 42, status: "pending" }, { status: 202 });
+      }
+      return base(input, init);
+    }));
+    renderPage();
+    const checkbox = screen.getByRole("checkbox", { name: "仅采集新闻" });
+    expect(checkbox).not.toBeChecked();
+    fireEvent.click(checkbox);
+    expect(screen.getByLabelText("评估档位")).toBeDisabled();
+    fireEvent.click(await screen.findByText("重新生成"));
+    await waitFor(() => expect(bodies).toHaveLength(1));
+    expect(bodies[0].skip_agent).toBe(true);
+    expect(bodies[0]).not.toHaveProperty("evaluation_tier");
+  });
+
   it("历史下载请求所选版本的 Markdown 并生成文件", async () => {
     const base = makeFetchMock();
     const requested: string[] = [];

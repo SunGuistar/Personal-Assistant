@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Request, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -96,6 +96,7 @@ class RegenerateIn(BaseModel):
     mode: str = "reuse"  # 兼容旧客户端，统一重新生成，不再区分 full
     client_request_id: str | None = Field(default=None, min_length=1, max_length=128)
     evaluation_tier: Literal["light", "medium", "heavy"] = "light"
+    skip_agent: StrictBool = False
 
 
 def _accepted(run: RunRecord, mr: Session, *, reused: bool) -> dict:
@@ -119,6 +120,7 @@ def regenerate(body: RegenerateIn, request: Request, mr: Session = Depends(get_m
             hub_session_factory=request.app.state.session_factory,
             mr_session_factory=request.app.state.mr_session_factory,
             clear_cache=False,
+            skip_agent=body.skip_agent,
             cancel_token=request.app.state.mr_runner.token_for(run_id),
         )
 

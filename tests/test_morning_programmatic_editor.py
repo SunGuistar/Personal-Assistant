@@ -1,7 +1,7 @@
-"""正文组装零模型调用；目标分析异常只复现分析，不修改其逻辑。"""
+"""正文组装零模型调用，兼容历史目标分析记录。"""
 import json
 from types import SimpleNamespace
-from app.morning_report.graph.workflow import node_editor, node_goal_analysis
+from app.morning_report.graph.workflow import node_editor, node_advice
 from tests.test_morning_stage4_graph import _initial, _deps
 
 
@@ -26,20 +26,19 @@ def test_editor_never_calls_llm_and_keeps_personal_and_action_fields():
     assert "## 四、信息说明" in draft and "### AI" in draft
 
 
-def test_goal_typeerror_can_be_reproduced_with_object_data_gaps(fclient):
+def test_malformed_combined_advice_explicitly_fails(fclient):
     class Agent:
-        def run(self, *a, **kw):
-            return json.dumps({"current_state": {"content": "证据不足", "kind": "unknown", "evidence_ids": []},
-                               "data_gaps": [{"content": "尚待确认"}]})
-    result = node_goal_analysis(_initial(), _deps(fclient, subagents=Agent()))["goal_result"]
-    assert result["status"] == "failed" and result["error"] == "TypeError"
+        def run(self, *args, **kwargs):
+            return json.dumps({"advices": {"content": "不是数组"}})
+    result = node_advice(_initial(), _deps(fclient, subagents=Agent()))["advice_result"]
+    assert result["status"] == "failed" and result["error"] == "ValueError"
+    assert result["advices"] == []
 
 
-def test_goal_agent_final_yesterday_is_validated_and_carried_through(fclient):
-    class Agent:
-        def run(self, *a, **kw):
-            return json.dumps({"current_state": {"content": "待确认", "kind": "unknown", "evidence_ids": []}, "data_gaps": [], "yesterday_report": {"version": 1, "completed": [], "goal_progress": [], "attention": [], "questions": [{"id": "q1", "title": "确认昨日情况", "summary": "当前证据不足。", "detail": "", "kind": "unknown", "evidence_ids": []}], "additional": [], "notices": []}})
-    result = node_goal_analysis(_initial(), _deps(fclient, subagents=Agent()))["goal_result"]
-    assert result["status"] == "ok"
-    assert result["analysis"]["yesterday_report"]["questions"][0]["title"] == "确认昨日情况"
-    assert "yesterday_error" not in result
+def test_legacy_yesterday_keeps_validated_items():
+    from app.morning_report.services.report_assembly import validate_yesterday
+    raw = {"version": 1, "completed": [], "goal_progress": [], "attention": [],
+           "questions": [{"id": "q1", "title": "确认昨日情况", "summary": "当前证据不足。",
+                          "detail": "", "kind": "unknown", "evidence_ids": []}],
+           "additional": [], "notices": []}
+    assert validate_yesterday(raw, {})["questions"][0]["title"] == "确认昨日情况"

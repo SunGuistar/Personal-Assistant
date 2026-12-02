@@ -1,4 +1,4 @@
-"""两类决策 Agent 的只读工具：来源可追溯，失败显式返回，普通日志只记录计数。"""
+"""晨报个人决策的只读工具，检索限于本轮快照。"""
 from __future__ import annotations
 import json
 import re
@@ -53,5 +53,4 @@ def make_tools(personal, stage, tracker=None,
             cancel_check()
         return finish("task_status", [r for r in personal_search(query[:500]) if r["source_id"].startswith("daily_tasks:")])
 
-    return [search_personal_records] if stage == "goal_analysis" else [
-        search_personal_records, search_task_status]
+    return [search_personal_records, search_task_status]

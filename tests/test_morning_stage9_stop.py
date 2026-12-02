@@ -32,24 +32,27 @@ def _seed(fclient, report_date="2026-11-10"):
         return collect.id, run.id
 
 
-class SlowSubagents(TraceSubagents):
-    """让 goal_analysis 慢 enough 以便在并行期间触发取消。"""
-
-    def run(self, name, prompt, tools):
-        if name == "goal_analysis":
-            time.sleep(0.5)
-        return super().run(name, prompt, tools)
-
-
-def test_cancel_before_workflow_stops_subsequent_nodes(fclient):
+def test_cancel_before_advice_stops_subsequent_nodes(fclient, monkeypatch):
     """取消后：后续工作流节点不再执行；不发布不完整晨报；阶段如实反映。"""
     from app.morning_report.config import MRSettings
+    from app.morning_report.graph import workflow
     from app.morning_report.services import progress as progress_mod
 
-    collect_id, rid = _seed(fclient)
+    _, rid = _seed(fclient)
     token = CancelToken()
-    deps = _deps(fclient, llm=FakeLLM(), subagents=SlowSubagents(), run_id=rid)
+    deps = _deps(fclient, llm=FakeLLM(), run_id=rid)
     settings = MRSettings(schedule_enabled=False)
+    personal_prepared = threading.Event()
+    continue_workflow = threading.Event()
+    original = workflow.node_personal_analysis
+
+    def prepare_then_pause(state, workflow_deps):
+        prepared = original(state, workflow_deps)
+        personal_prepared.set()
+        assert continue_workflow.wait(10)
+        return prepared
+
+    monkeypatch.setattr(workflow, "node_personal_analysis", prepare_then_pause)
 
     result: dict = {}
     err: list[BaseException] = []
@@ -67,20 +70,16 @@ def test_cancel_before_workflow_stops_subsequent_nodes(fclient):
 
     t = threading.Thread(target=work)
     t.start()
-    # 等资讯分析完成（检查点开始生效的时点），再取消
-    from app.morning_report.services import progress as _pm
-    for _ in range(200):
-        with fclient.app.state.mr_session_factory() as mr:
-            row = mr.execute(select(RunStage).where(
-                RunStage.run_id == rid, RunStage.stage == "info_analysis")).scalars().first()
-            if row is not None and row.status == "success":
-                break
-        time.sleep(0.05)
-    token.cancel()
-    t.join(timeout=60)
+    try:
+        assert personal_prepared.wait(10)
+    finally:
+        token.cancel()
+        continue_workflow.set()
+        t.join(timeout=10)
 
     assert not t.is_alive()
-    assert isinstance(err[0], GenerationCancelled) if err else True
+    assert len(err) == 1 and isinstance(err[0], GenerationCancelled)
+    assert "out" not in result
     with fclient.app.state.mr_session_factory() as mr:
         run = mr.get(RunRecord, rid)
         assert run.status == "running"  # 直接调用路径不经过 Runner，终态落库由 Runner 负责
@@ -89,6 +88,7 @@ def test_cancel_before_workflow_stops_subsequent_nodes(fclient):
     # 已完成的保留；建议及之后未执行
     assert statuses["info_analysis"] == "success"
     assert statuses["advice"] == "pending"
+    assert statuses["evaluation"] == "pending"
     assert statuses["editor"] == "pending"
     assert statuses["publish"] == "pending"
     with fclient.app.state.mr_session_factory() as mr:
@@ -204,7 +204,7 @@ def test_stop_result_agrees_with_published_history(fclient, monkeypatch, stop_be
 
     class BlockingSubagents(TraceSubagents):
         def run(self, name, prompt, tools):
-            if name == "goal_analysis":
+            if name == "advice":
                 entering_analysis.set()
                 assert continue_analysis.wait(10)
             return super().run(name, prompt, tools)

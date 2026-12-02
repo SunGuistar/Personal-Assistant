@@ -1,6 +1,6 @@
-"""GoalAnalysis / ActionSuggest 两个 Subagent 的生产实现（LangChain create_agent，T15 验证路径）。
+"""晨报 Subagent 的 LangChain create_agent 实现。
 
-两个 Agent 使用显式传入的只读检索工具；不强制无必要的工具调用。
+合并后的个人分析与建议使用只读工具，评估和修正只读请求中的冻结依据。
 Subagent 失败向外抛（工作流节点按规则降级）；不静默吞错。
 """
 
@@ -53,7 +53,6 @@ class LangChainSubagentRunner(SubagentRunner):
         )
         from . import prompts
         system = {
-            "goal_analysis": prompts.GOAL_SYSTEM,
             "advice": prompts.ADVICE_SYSTEM,
             "evaluation": prompts.EVALUATION_SYSTEM,
             "correction": prompts.CORRECTION_SYSTEM,

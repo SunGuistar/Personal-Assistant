@@ -127,7 +127,7 @@ function writePendingSubmissionId(id: string | null): void {
 export function useRegenerate() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (args: { report_date?: string; evaluation_tier?: EvaluationTier } = {}) => {
+    mutationFn: async (args: { report_date?: string; evaluation_tier?: EvaluationTier; skip_agent?: boolean } = {}) => {
       const clientRequestId = readPendingSubmissionId() ?? newSubmissionId();
       writePendingSubmissionId(clientRequestId);
       try {

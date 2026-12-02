@@ -111,7 +111,7 @@ class TraceSubagents:
             raise RuntimeError(f"{name} 首次失败（注入）")
         time.sleep(0.05)
         self.events.append((f"{name}:end", time.perf_counter()))
-        return json.dumps({"current_state": {"content": "现有记录不足以验证完整个人进展", "kind": "unknown", "evidence_ids": []}, "progress": [], "risks": [], "goal_observations": [], "associations": [], "questions": [], "data_gaps": []} if name == "goal_analysis" else {"advices": [], "note": "没有足够依据，不凑数"}, ensure_ascii=False)
+        return json.dumps({"advices": [], "note": "没有足够依据，不凑数"}, ensure_ascii=False)
 
 
 def _deps(fclient, llm=None, subagents=None, run_id=1):
@@ -128,7 +128,7 @@ def _initial(run_id=1):
         "run_id": run_id, "snapshot_id": "snap-x", "report_date": "2026-11-10",
         "window_start": "2026-11-09T08:00:00+08:00", "window_end": "2026-11-10T08:00:00+08:00",
         "news": NEWS, "clues": [], "ai_daily": AI_DAILY,
-        "personal": {"daily_done": [{"id": 1, "source_id": "daily_tasks:1", "title": "读论文", "done": True}], "longterm_highlight": [],
+        "personal": {"daily_done": [{"id": 1, "source_id": "daily_tasks:1", "title": "读论文", "done": True, "completed_at": "2026-11-09T10:00:00+08:00"}], "longterm_highlight": [],
                      "longterm_active": [], "important_infos": []},
     }
 
@@ -159,12 +159,8 @@ def test_full_workflow_publish(fclient):
         assert "- [LangGraph 0.6 发布](https://example.com/a1)" in ver.content_md
         assert "{{AI_NEWS_LIST}}" not in ver.content_md
         assert mr.execute(select(Evaluation).where(Evaluation.version_id == ver.id)).first() is None
-        # 两个核心 Agent 均执行，技术研究不再调用
-    deps.subagents.events  # goal/advice 事件存在
-    starts = [t for e, t in deps.subagents.events if e.endswith(":start")]
-    assert not any(e.startswith("tech_research") for e, _ in deps.subagents.events)
-    assert any(e.startswith("advice") for e, _ in deps.subagents.events)
-    assert any(e.startswith("goal_analysis") for e, _ in deps.subagents.events)
+        assert "goal" not in ver.sections
+    assert [event for event, _ in deps.subagents.events] == ["advice:start", "advice:end"]
 
 
 def test_second_version_not_primary(fclient):
@@ -210,19 +206,10 @@ def test_removed_evaluation_is_never_called(fclient):
 
 def test_subagent_failure_degrades(fclient):
     """Subagent 失败 → 节点降级（结论缺失），图继续完成并发布。"""
-    deps = _deps(fclient, subagents=TraceSubagents(fail_first={"goal_analysis": True}))
+    deps = _deps(fclient, subagents=TraceSubagents(fail_first={"advice": True}))
     final = asyncio.run(_run_graph(fclient, deps, _initial()))
-    assert final["goal_result"]["status"] == "failed"
+    assert final["advice_result"]["status"] == "failed"
     assert final["publish"]["version_no"] == 1  # 降级不阻塞发布
-
-
-def test_advice_after_subagents(fclient):
-    deps = _deps(fclient)
-    asyncio.run(_run_graph(fclient, deps, _initial()))
-    names = [e for e, _ in deps.subagents.events]
-    # ActionSuggest 走 Subagent Runner，并在 GoalAnalysis 完成后执行
-    assert names.index("goal_analysis:end") < names.index("advice:start")
-    assert any(e.startswith("goal_analysis") for e in names)
 
 
 def test_deterministic_preparation_needs_no_model_or_stage_cache(fclient):
@@ -230,14 +217,14 @@ def test_deterministic_preparation_needs_no_model_or_stage_cache(fclient):
     deps1 = _deps(fclient, llm=llm, run_id=1)
     asyncio.run(_run_graph(fclient, deps1, _initial(run_id=1)))
     n_after_first = len(llm.calls)
-    # 同样输入再次执行：资讯/个人准备仍零模型，两个 Agent 正常获取上下文
+    # 同样输入再次执行：资讯/个人准备仍零模型，合并后的 Agent 正常获取上下文
     deps2 = _deps(fclient, llm=llm, run_id=2)
     asyncio.run(_run_graph(fclient, deps2, _initial(run_id=2)))
     info_calls_1 = sum(1 for c in llm.calls[:n_after_first] if "选出值得进入晨报" in c)
     info_calls_2 = sum(1 for c in llm.calls[n_after_first:] if "选出值得进入晨报" in c)
     assert info_calls_1 == 0 and info_calls_2 == 0
     assert len(llm.calls) == 0  # 主编及资讯整理均为程序步骤
-    assert [e for e, _ in deps2.subagents.events] == ["goal_analysis:start", "goal_analysis:end", "advice:start", "advice:end"]
+    assert [e for e, _ in deps2.subagents.events] == ["advice:start", "advice:end"]
     with fclient.app.state.mr_session_factory() as mr:
         assert mr.execute(select(StageCache)).scalars().all() == []  # 不缓存伪造的模型资讯分析
 

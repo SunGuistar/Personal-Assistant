@@ -79,7 +79,7 @@ export function MorningReportPage() {
             onSubmitted={(id) => {
               setActive({ run: { id, run_date: "", kind: "generate", status: "pending",
                 error: null, started_at: null, finished_at: null }, active: true,
-                stages: [], recent: [], done_count: 0, total_count: 9,
+                stages: [], recent: [], done_count: 0, total_count: 8,
                 seq: 0, server_now: new Date().toISOString(), stall_seconds: 150 });
               // 立即切换到新任务并置活动态（不等 5s 轮询，按钮即刻互斥）
               fetchProgress(id)
@@ -152,6 +152,7 @@ function GenerationActions({ running, runId, runStatus, published, lockedTier, o
   const [busy, setBusy] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [tier, setTier] = useState<EvaluationTier>("light");
+  const [skipAgent, setSkipAgent] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   useEffect(() => {
     if (!running) setStopping(false); // 任务离开活动态后复位停止按钮
@@ -163,7 +164,7 @@ function GenerationActions({ running, runId, runStatus, published, lockedTier, o
     setBusy(true);
     setErrorMessage(null);
     try {
-      const res = await regenerate.mutateAsync({ evaluation_tier: tier });
+      const res = await regenerate.mutateAsync(skipAgent ? { skip_agent: true } : { evaluation_tier: tier });
       onSubmitted(res.run_id); // 立即切换，不等 /status 轮询
       setTimeout(() => qc.invalidateQueries({ queryKey: ["morning"] }), 8000);
     } catch (e) {
@@ -195,11 +196,16 @@ function GenerationActions({ running, runId, runStatus, published, lockedTier, o
   return (
     <div className="flex items-center gap-2">
       <label className="flex items-center gap-1 text-xs text-neutral-500 dark:text-neutral-400">
+        <input type="checkbox" checked={skipAgent} disabled={disabled}
+          onChange={(event) => setSkipAgent(event.target.checked)} />
+        仅采集新闻
+      </label>
+      <label className="flex items-center gap-1 text-xs text-neutral-500 dark:text-neutral-400">
         评估档位
         <select
           aria-label="评估档位"
           value={shownTier}
-          disabled={disabled}
+          disabled={disabled || skipAgent}
           onChange={(event) => setTier(event.target.value as EvaluationTier)}
           className="rounded border border-neutral-300 bg-transparent px-1 py-0.5 text-xs disabled:opacity-60 dark:border-neutral-600"
         >
@@ -229,6 +235,11 @@ function GenerationActions({ running, runId, runStatus, published, lockedTier, o
   );
 }
 
+function generationModeLabel(mode: string) {
+  if (mode === "news_only") return "仅采集新闻";
+  return mode === "auto" ? "自动生成" : "手动生成";
+}
+
 function ReportTab({ data, loading, error }: { data?: Report; loading: boolean; error?: unknown }) {
   if (loading) return <p className="text-sm text-neutral-500">加载中…</p>;
   if (error) return <p role="alert" className="text-sm text-red-600">晨报加载失败，请刷新重试。</p>;
@@ -240,7 +251,7 @@ function ReportTab({ data, loading, error }: { data?: Report; loading: boolean; 
       <StarredMorningReport key={data.id} report={data} />
       <footer className="mt-6 border-t border-neutral-200 pt-3 text-xs text-neutral-400 dark:border-neutral-800">
         窗口 {data.window_start.slice(0, 16)} ~ {data.window_end.slice(0, 16)} · 快照 {data.snapshot_id} ·{" "}
-        {data.generation_mode === "auto" ? "自动生成" : "手动生成"} · {data.created_at.slice(0, 16)}
+        {generationModeLabel(data.generation_mode)} · {data.created_at.slice(0, 16)}
       </footer>
     </article>
   );
@@ -283,7 +294,7 @@ const STAGE_PURPOSE: Record<string, string> = {
   info_analysis: "按官方榜单顺序整理国内/国际新闻，AIHOT 保留完整标题列表，不调用模型筛选",
   personal_analysis: "准备只读个人数据与数量检查，缺失记录不等于没有进展",
   goal_analysis: "仅根据昨日活动、长期计划及个人记录识别目标进展，不接收新闻（Subagent）",
-  advice: "仅根据个人数据与目标分析形成 0–3 条行动建议，不接收新闻（后置）",
+  advice: "根据本轮个人记录分析目标并形成 0–3 条行动建议",
   evaluation: "轻档单次整组评估候选建议，逐条核对事实、依据与去向；不执行动作",
   editor: "仅用程序将来源新闻、建议与依据快照组装为正文，不调用模型",
   publish: "保存报告版本，不更新向量索引",
@@ -666,7 +677,7 @@ function HistoryModal({ date, versionNo, onClose }: {
               <StarredMorningReport key={data.id} report={data} />
               <footer className="mt-6 border-t border-neutral-200 pt-3 text-xs text-neutral-400">
                 窗口 {data.window_start.slice(0, 16)} ~ {data.window_end.slice(0, 16)} ·{" "}
-                {data.generation_mode === "auto" ? "自动生成" : "手动生成"} · {data.created_at.slice(0, 16)}
+                {generationModeLabel(data.generation_mode)} · {data.created_at.slice(0, 16)}
               </footer>
             </article>
           )}

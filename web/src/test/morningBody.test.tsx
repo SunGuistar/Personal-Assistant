@@ -1,6 +1,18 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { MorningReportBody } from "../components/MorningReportBody";
 
+it("新版晨报的四、信息说明默认收起，点击标题后展开", () => {
+  render(<MorningReportBody text={"## 三、今日建议\n继续推进。\n## 四、信息说明\n来源与覆盖说明"}
+    newsContent={{ version: 1, categories: { domestic: [], international: [], ai: [] }, overview: [], errors: {} }} />);
+
+  const summary = screen.getByText("四、信息说明");
+  const detail = screen.getByText("来源与覆盖说明").closest("details");
+  expect(detail).toContainElement(summary);
+  expect(detail).not.toHaveAttribute("open");
+  fireEvent.click(summary);
+  expect(detail).toHaveAttribute("open");
+});
+
 it("三类新闻摘要可展开，标题跳转与信息说明折叠保持有效", () => {
   render(<MorningReportBody text={`## 二、重要资讯
 ### 国内

@@ -30,8 +30,7 @@ STAGE_DEFS: list[dict] = [
     {"stage": "snapshot", "title": "准备本轮数据", "group": None},
     {"stage": "info_analysis", "title": "资讯整理", "group": None},
     {"stage": "personal_analysis", "title": "个人数据准备", "group": None},
-    {"stage": "goal_analysis", "title": "目标分析 Subagent", "group": None},
-    {"stage": "advice", "title": "建议 Subagent", "group": None},
+    {"stage": "advice", "title": "目标分析与行动建议", "group": None},
     {"stage": "evaluation", "title": "建议评估", "group": None},
     {"stage": "editor", "title": "正文组装", "group": None},
     {"stage": "publish", "title": "发布归档", "group": None},
@@ -227,6 +226,24 @@ def empty_snapshot(stall_seconds: int = 150) -> dict:
             "done_count": 0, "total_count": 0, "seq": 0,
             "server_now": _now(), "stall_seconds": stall_seconds}
 
+
+def _stage_snapshot(d: dict, row: RunStage | None) -> dict:
+    return {
+        "stage": d["stage"],
+        "title": row.title if row else d["title"],
+        "group": d["group"],
+        "status": row.status if row else "pending",
+        "summary": row.summary if row else "",
+        "reason": row.reason if row else "",
+        "started_at": row.started_at if row else None,
+        "finished_at": row.finished_at if row else None,
+        "elapsed_ms": row.elapsed_ms if row else None,
+        "attempts": row.attempts if row else 0,
+        "last_event_at": row.last_event_at if row else None,
+        "data": row.data if row else None,
+    }
+
+
 def snapshot(mr: Session, run_id: int, stall_seconds: int = 150) -> dict:
     """完整进度快照：运行状态 + 阶段列表（含未开始）+ 最近动态 + 服务器时间与阈值。"""
 
@@ -238,22 +255,12 @@ def snapshot(mr: Session, run_id: int, stall_seconds: int = 150) -> dict:
     ).scalars().all()
     by_stage = {r.stage: r for r in stage_rows}
     stages = []
+    legacy_goal = by_stage.get("goal_analysis")
     for d in STAGE_DEFS:
+        if d["stage"] == "advice" and legacy_goal is not None:
+            stages.append(_stage_snapshot({"stage": "goal_analysis", "group": None}, legacy_goal))
         row = by_stage.get(d["stage"])
-        stages.append({
-            "stage": d["stage"],
-            "title": d["title"],
-            "group": d["group"],
-            "status": row.status if row else "pending",
-            "summary": row.summary if row else "",
-            "reason": row.reason if row else "",
-            "started_at": row.started_at if row else None,
-            "finished_at": row.finished_at if row else None,
-            "elapsed_ms": row.elapsed_ms if row else None,
-            "attempts": row.attempts if row else 0,
-            "last_event_at": row.last_event_at if row else None,
-            "data": row.data if row else None,
-        })
+        stages.append(_stage_snapshot(d, row))
     recent = [
         {"id": l.id, "at": l.at, "stage": l.stage, "level": l.level, "message": l.message}
         for l in mr.execute(

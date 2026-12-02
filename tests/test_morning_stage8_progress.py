@@ -24,8 +24,8 @@ def _run(fclient, status="running"):
         return r.id
 
 
-@pytest.mark.parametrize("stage", ["goal_analysis", "advice"])
-def test_subagent_quota_failure_is_visible_in_progress(fclient, stage):
+def test_subagent_quota_failure_is_visible_in_progress(fclient):
+    stage = "advice"
     import httpx
     from openai import PermissionDeniedError
     from app.morning_report.graph import workflow
@@ -70,9 +70,9 @@ def test_stage_lifecycle(fclient):
         assert row.status == "success" and row.summary == "正文 1200 字"
         assert row.elapsed_ms is not None and row.data == {"chars": 1200}
         # 降级跳过
-        t.stage_completed("goal_analysis", status="skipped", reason="执行失败，按规则降级")
+        t.stage_completed("advice", status="skipped", reason="执行失败，按规则降级")
         mr.expire_all()
-        tr = mr.execute(select(RunStage).where(RunStage.stage == "goal_analysis")).scalars().one()
+        tr = mr.execute(select(RunStage).where(RunStage.stage == "advice")).scalars().one()
         assert tr.status == "skipped" and "降级" in tr.reason
 
 
@@ -83,13 +83,13 @@ def test_snapshot_covers_all_stages_and_groups(fclient):
         t.stage_completed("collect", summary="复用采集", status="skipped", reason="x")
         t.stage_started("editor")
         snap = progress_mod.snapshot(mr, rid, stall_seconds=99)
-    assert snap["total_count"] == 9  # 完整阶段列表，含未开始
+    assert snap["total_count"] == 8  # 完整阶段列表，含未开始
     statuses = {s["stage"]: s["status"] for s in snap["stages"]}
     assert statuses["collect"] == "skipped" and statuses["editor"] == "running"
     assert "quality_eval" not in statuses
     assert "fact_check" not in statuses
     groups = {s["stage"]: s["group"] for s in snap["stages"]}
-    assert groups["goal_analysis"] is None
+    assert "goal_analysis" not in groups
     assert groups["advice"] is None and groups["evaluation"] is None  # 建议与评估后置，不属于并行组
     assert snap["stall_seconds"] == 99 and snap["server_now"]
     assert snap["done_count"] == 1
@@ -110,10 +110,23 @@ def test_legacy_fact_check_stage_is_preserved_but_hidden(fclient):
                         sort_order=9, status="success"))
         mr.commit()
         snap = progress_mod.snapshot(mr, rid)
-        assert snap["total_count"] == 9
+        assert snap["total_count"] == 8
         assert all(stage["stage"] != "fact_check" for stage in snap["stages"])
         assert mr.execute(select(RunStage).where(
             RunStage.run_id == rid, RunStage.stage == "fact_check")).scalar_one().status == "success"
+
+
+def test_legacy_goal_stage_and_advice_title_remain_readable(fclient):
+    rid = _run(fclient, status="success")
+    with fclient.app.state.mr_session_factory() as mr:
+        mr.add_all([
+            RunStage(run_id=rid, stage="goal_analysis", title="历史目标分析", sort_order=4, status="success"),
+            RunStage(run_id=rid, stage="advice", title="历史建议", sort_order=5, status="success"),
+        ])
+        mr.commit()
+        stages = progress_mod.snapshot(mr, rid)["stages"]
+    assert [(stage["stage"], stage["title"]) for stage in stages[4:6]] == [
+        ("goal_analysis", "历史目标分析"), ("advice", "历史建议")]
 
 
 def test_seq_changes_on_stage_update_without_new_rows(fclient):
@@ -176,7 +189,7 @@ def test_progress_api_snapshot_and_active(fclient):
     assert res.status_code == 200
     body = res.json()
     assert body["run"]["id"] == rid and body["seq"] > 0
-    assert len(body["stages"]) == 9
+    assert len(body["stages"]) == 8
     act = fclient.get("/api/morning/progress/active", params={"report_date": "2026-11-11"}).json()
     assert act["active"] is True and act["run"]["id"] == rid
     # 终态后 active=False
@@ -326,7 +339,7 @@ def test_run_generate_writes_stage_flow(fclient):
     statuses = {s["stage"]: s["status"] for s in snap["stages"]}
     # 并行 Subagent 都真实执行完成（独立状态，非顺序伪装）
     assert "tech_research" not in statuses
-    assert statuses["goal_analysis"] == "success"
+    assert "goal_analysis" not in statuses
     assert statuses["advice"] == "success"
     assert statuses["editor"] == "success"
     assert "fact_check" not in statuses

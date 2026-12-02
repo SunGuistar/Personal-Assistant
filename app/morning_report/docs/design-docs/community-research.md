@@ -1,5 +1,7 @@
 # T09 用资讯标题和公开社区资料补充建议依据
 
+> 历史设计。2026-12-01 起，新生成依照[个人建议设计](personal-advice.md)只使用个人依据，已保存的社区链接可随旧报告查看。
+
 状态：设计已确认。实施范围见 [Issue #10](https://github.com/SunGuistar/Personal-Assistant/issues/10)，业务依据见[个人回顾与行动建议](../product-specs/personal-review.md)和[生成与重新生成](../product-specs/report-generation.md)。
 
 ## 公开主题

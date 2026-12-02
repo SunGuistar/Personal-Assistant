@@ -109,7 +109,7 @@ export function MorningReportBody({ text, newsSelection, newsContent, yesterdayC
       {tail >= 0 && <MorningReportBody text={lines.slice(tail).join("\n")} newsSelection={newsSelection} yesterdayContent={yesterdayContent} {...importance} />}
     </div>;
   }
-  const start = lines.findIndex((line) => /^#{1,3}\s+(?:[五5][、.．]\s*)?信息说明\s*$/.test(line));
+  const start = lines.findIndex((line) => /^#{1,3}\s+(?:[三四五345][、.．]\s*)?信息说明\s*$/.test(line));
   const heading = start < 0 ? null : /^(#{1,3})\s+(.+)$/.exec(lines[start]);
   let end = start + 1;
   if (heading) {

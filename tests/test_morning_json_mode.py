@@ -16,35 +16,27 @@ def completion(content, tools=None):
             "choices": [{"index": 0, "finish_reason": "tool_calls" if tools else "stop", "message": message}]}
 
 
-def test_goal_format_contract_reaches_model_and_example_passes_validation(monkeypatch):
-    from app.morning_report.graph import prompts
+def test_combined_advice_contract_reaches_model(monkeypatch):
     from app.morning_report.graph.subagents import LangChainSubagentRunner
-    from app.morning_report.graph.workflow import node_goal_analysis
+    from app.morning_report.graph.workflow import node_advice
     from app.morning_report.config import MRSettings
-    from app.morning_report.services.report_assembly import validate_yesterday
 
     monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
-    prompt = prompts.GOAL_ANALYSIS.format(context="CONTEXT_END_MARKER")
-    tail = prompt.split("CONTEXT_END_MARKER", 1)[1]
-    example = json.loads(next(line for line in tail.splitlines() if line.startswith('{"current_state"')))
-    validate_yesterday(example["yesterday_report"], {"daily_tasks:1": {}})
     runner = LangChainSubagentRunner(MRSettings())
     deps = SimpleNamespace(cancel_token=None, progress=None, subagents=runner)
     with respx.mock() as mock:
         route = mock.post("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions").respond(
-            200, json=completion(json.dumps(example, ensure_ascii=False)))
-        result = node_goal_analysis(_initial(), deps)["goal_result"]
-    assert result["status"] == "ok"
-    assert result["analysis"]["yesterday_report"] == example["yesterday_report"]
+            200, json=completion('{"advices":[],"note":"证据不足"}'))
+        result = node_advice(_initial(), deps)["advice_result"]
+    assert result["status"] == "ok" and result["advices"] == []
+    assert route.call_count == 1
     body = json.loads(route.calls[0].request.content)
     assert body["response_format"] == {"type": "json_object"}
-    system = next(m["content"] for m in body["messages"] if m["role"] == "system")
-    user = next(m["content"] for m in body["messages"] if m["role"] == "user")
-    assert "不能用整数" in system
-    assert "summary" in system and "evidence_ids" in system
-    assert "最终输出格式检查" in user
-    assert user.index("最终输出格式检查") > user.index("输入：")
-    assert "禁止照抄" in user
+    assert body["enable_thinking"] is False
+    system, user = (msg["content"] for msg in body["messages"])
+    assert "先识别当前长期目标" in system
+    assert "evidence_ids" in user and "读论文" in user
+    assert "yesterday_report" not in user and "LangGraph 0.6 发布" not in user
 
 
 @pytest.mark.parametrize("invalid_item", [
@@ -52,16 +44,12 @@ def test_goal_format_contract_reaches_model_and_example_passes_validation(monkey
     {"id": "c1", "title": "完成整理", "detail": "", "kind": "confirmed", "evidence_ids": ["daily_tasks:1"]},
     {"id": "c1", "title": "完成整理", "summary": "完成记录中的任务。", "detail": "", "kind": "confirmed"},
 ])
-def test_goal_incomplete_or_wrongly_typed_yesterday_still_fails(invalid_item):
-    from app.morning_report.graph.workflow import node_goal_analysis
-    payload = {"current_state": {"content": "证据不足", "kind": "unknown", "evidence_ids": []},
-               "yesterday_report": {"version": 1, "completed": [invalid_item], "goal_progress": [],
-                                    "attention": [], "questions": [], "additional": [], "notices": []}}
-    agent = SimpleNamespace(run=lambda *a, **kw: json.dumps(payload, ensure_ascii=False))
-    deps = SimpleNamespace(cancel_token=None, progress=None, subagents=agent)
-    result = node_goal_analysis(_initial(), deps)["goal_result"]
-    assert result["status"] == "failed"
-    assert result["error"] == "ValueError"
+def test_invalid_legacy_yesterday_is_rejected(invalid_item):
+    from app.morning_report.services.report_assembly import validate_yesterday
+    payload = {"version": 1, "completed": [invalid_item], "goal_progress": [],
+               "attention": [], "questions": [], "additional": [], "notices": []}
+    with pytest.raises(ValueError, match="yesterday_report"):
+        validate_yesterday(payload, {"daily_tasks:1": {}})
 
 
 @pytest.mark.parametrize("base,model", [("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3.7-plus"),
@@ -98,8 +86,8 @@ def test_editor_never_asks_model_for_markdown(payload):
     assert "我的昨日" not in result["draft"]
 
 
-@pytest.mark.parametrize("stage", ["goal_analysis", "advice"])
-def test_json_mode_survives_real_agent_tool_loop(monkeypatch, stage):
+def test_json_mode_survives_real_agent_tool_loop(monkeypatch):
+    stage = "advice"
     from app.morning_report.graph.subagents import LangChainSubagentRunner
     from app.morning_report.config import MRSettings
     monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")

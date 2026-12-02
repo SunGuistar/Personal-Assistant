@@ -20,7 +20,7 @@ def assembly_state(mr, source):
     from .report_news_content import display_sections
     from .report_assembly import display_yesterday
     sections = display_yesterday(mr, source, display_sections(mr, source))
-    if not isinstance(sections.get("goal"), dict) or not isinstance(sections.get("advice"), dict):
+    if not isinstance(sections.get("advice"), dict):
         raise DomainError("该晨报缺少分析结果，请先重新生成", code="assembly_input_missing", status_code=409)
     saved = sections.get("assembly_input")
     if isinstance(saved, dict):
@@ -38,7 +38,7 @@ def assembly_state(mr, source):
             "personal": sections.get("assembly_personal") or {},
             "personal_summary": sections.get("personal_summary", ""),
             "news_selection": sections.get("news_selection", {}),
-            "goal_result": sections["goal"], "advice_result": sections["advice"],
+            "goal_result": sections.get("goal"), "advice_result": sections["advice"],
             "yesterday_content": sections.get("yesterday_content")}
 
 

@@ -2,7 +2,7 @@
 
 步骤（V0.6 §五）：清阶段缓存 → 采集(缺则补)
 → 准备本轮数据 → LangGraph 工作流 → 结果落库。
-两个分析 Subagent 使用配置的 DashScope 模型；主编仅程序组装，不创建模型客户端。
+个人分析与建议、评估和按需修正使用配置的 DashScope 模型；主编仅程序组装，不创建模型客户端。
 """
 
 from __future__ import annotations
@@ -29,7 +29,8 @@ from ..services.cancel import GenerationCancelled, check_cancel
 from ..services.llm_router import ModelNotAllowedError
 from ..services.qdrant_store import QdrantStore
 from ..graph.subagents import LangChainSubagentRunner
-from ..graph.workflow import WorkflowDeps, build_workflow
+from ..graph.workflow import WorkflowDeps, build_workflow, node_editor, node_info_analysis, node_publish
+from .hub_readonly import decision_personal
 
 logger = logging.getLogger(__name__)
 
@@ -176,7 +177,7 @@ def run_generate(mr: Session, run_id: int, settings: MRSettings,
                  store: QdrantStore | None = None,
                  provider=None, hub_session_factory=None, mr_session_factory=None,
                  clear_cache: bool | None = None, personal_ctx_override: dict | None = None,
-                 cancel_token=None) -> dict:
+                 cancel_token=None, skip_agent: bool = False) -> dict:
     """执行一期生成。deps_override 仅供测试注入（此时 LLM 无真实调用）。
     cancel_token：协作式取消令牌（Runner 注册）；检查点处抛 GenerationCancelled。
 
@@ -191,7 +192,7 @@ def run_generate(mr: Session, run_id: int, settings: MRSettings,
         mr_session_factory if mr_session_factory is not None else mr, run_id)
     check_cancel(cancel_token)
     tracker.stage_started("collect")
-    if clear_cache:
+    if clear_cache and not skip_agent:
         log_run(mr, run_id, "generate", f"开始生成（mode={mode}），清理上一轮阶段缓存")
         cleared = stage_cache.clear_all(mr)
         log_run(mr, run_id, "generate", f"阶段缓存已清理 {cleared} 条")
@@ -317,6 +318,26 @@ def run_generate(mr: Session, run_id: int, settings: MRSettings,
     # 4) 工作流。旧运行记录没有独立的个人回顾窗口。
     window_start = run.window_start or collect.window_start
     window_end = run.window_end or collect.window_end
+    initial = {
+        "run_id": run_id, "snapshot_id": snapshot_id, "report_date": run.run_date,
+        "generation_mode": "news_only" if skip_agent else mode,
+        "window_start": window_start, "window_end": window_end,
+        "evaluation_tier": run.evaluation_tier or "light",
+        "news": news, "clues": clues, "ai_daily": ai_daily,
+        "coverage_notes": coverage_notes, "news_errors": news_errors,
+    }
+    if skip_agent:
+        deps = WorkflowDeps(llm=None, subagents=None, mr_session_factory=mr_session_factory, run_id=run_id)
+        deps.progress = tracker
+        deps.cancel_token = cancel_token
+        initial.update(node_info_analysis(initial, deps))
+        for stage in ("personal_analysis", "advice", "evaluation"):
+            check_cancel(cancel_token)
+            tracker.stage_completed(stage, status="skipped", reason="本次仅采集新闻")
+        initial.update(node_editor(initial, deps))
+        final = node_publish(initial, deps)
+        return _finish_generation(mr, run_id, final)
+
     if personal_ctx_override is not None:
         personal_ctx = personal_ctx_override
     elif deps_override is not None:
@@ -363,29 +384,10 @@ def run_generate(mr: Session, run_id: int, settings: MRSettings,
                             mr_session_factory=mr_session_factory, run_id=run_id)
         deps.recorder = _recorder
         subagents.recorder = _recorder
-        subagents.configure_context(personal_ctx, tracker, cancel_token)
+        subagents.configure_context(decision_personal(personal_ctx, window_start, window_end), tracker, cancel_token)
         log_run(mr, run_id, "generate", f"分析 Subagent 模型: {settings.dashscope_model}；主编程序组装，不调用模型")
 
-    from . import community_research
-    community = community_research.prepare(
-        mr, run.run_date, personal_ctx,
-        [item.get("title") for item in news] + [item.get("title") for item in ai_daily],
-        settings, cancel_token)
-    log_run(mr, run_id, "advice", f"社区检索：{community['status']}",
-            detail={"status": community["status"],
-                    "topics": [entry["topic"] for entry in community["topics"]],
-                    "reused_topics": community["reused_topics"],
-                    "queried_topics": community["queried_topics"]})
-
-    initial = {
-        "run_id": run_id, "snapshot_id": snapshot_id, "report_date": run.run_date, "generation_mode": mode,
-        "window_start": window_start, "window_end": window_end,
-        "evaluation_tier": run.evaluation_tier or "light",
-        "community": community,
-        "news": news, "clues": clues, "ai_daily": ai_daily,
-        "coverage_notes": coverage_notes, "news_errors": news_errors,
-        "personal": personal_ctx,
-    }
+    initial["personal"] = personal_ctx
     if getattr(deps, "progress", None) is None:
         deps.progress = tracker  # 节点级阶段跟踪
     deps.cancel_token = cancel_token
@@ -403,6 +405,10 @@ def run_generate(mr: Session, run_id: int, settings: MRSettings,
         log_run(mr, run_id, "generate", message, level="error")
         raise
 
+    return _finish_generation(mr, run_id, final)
+
+
+def _finish_generation(mr: Session, run_id: int, final: dict) -> dict:
     if final.get("publish"):
         log_run(mr, run_id, "publish", "晨报已发布", detail=final["publish"])
     else:

@@ -60,7 +60,7 @@ def test_subagent_raises_json_mode_unsupported(monkeypatch):
         route = mock.post(BASE + "/chat/completions").respond(
             400, json=_error_payload(UNSUPPORTED_MSG))
         with pytest.raises(JsonModeUnsupportedError, match=runner._settings.dashscope_model):
-            runner.run("goal_analysis", "请输出 JSON", runner.tools_for("goal_analysis"))
+            runner.run("advice", "请输出 JSON", runner.tools_for("advice"))
         assert route.call_count == 1
 
 

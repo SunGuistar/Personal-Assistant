@@ -21,7 +21,7 @@ def test_retired_memory_not_forwarded_or_accepted_as_evidence(fclient):
 def test_no_daily_tech_research(fclient):
     nodes = build_workflow(_deps(fclient)).compile().nodes
     assert "tech_research" not in nodes
-    assert "goal_analysis" in nodes and "advice" in nodes
+    assert "goal_analysis" not in nodes and "advice" in nodes
 
 
 def test_personal_source_is_readonly_and_complete(tmp_path):
@@ -75,8 +75,9 @@ def test_official_rank_only_ten_original_titles_and_times(category):
     assert sum(r.call_count for r in details) == 10
 
 
-@pytest.mark.parametrize('stage,tool_name', [('goal_analysis', 'search_personal_records'), ('advice', 'search_task_status')])
-def test_runner_executes_only_snapshot_personal_tools(fclient, monkeypatch, stage, tool_name):
+@pytest.mark.parametrize('tool_name', ['search_personal_records', 'search_task_status'])
+def test_runner_executes_only_snapshot_personal_tools(fclient, monkeypatch, tool_name):
+    stage = "advice"
     from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
     from langchain_core.messages import AIMessage
     from app.morning_report.graph.subagents import LangChainSubagentRunner
@@ -104,31 +105,47 @@ def test_history_tools_removed_and_personal_lookup_stays_in_snapshot(fclient):
     with fclient.app.state.mr_session_factory() as db:
         db.add(ReportVersion(report_date='2026-11-09', content_md='历史秘密项目', sections={}))
         db.commit()
-    tools = make_tools({}, 'goal_analysis')
-    assert [t.name for t in tools] == ['search_personal_records']
+    tools = make_tools({}, 'advice')
+    assert [t.name for t in tools] == ['search_personal_records', 'search_task_status']
     assert json.loads(tools[0].invoke({'query': '历史秘密项目'}))['records'] == []
-    assert [t.name for t in make_tools({}, 'advice')] == ['search_personal_records', 'search_task_status']
 
 
-def test_full_personal_enters_agents_but_news_body_is_excluded(fclient):
+def test_all_model_stages_exclude_news_community_and_history(fclient):
     import asyncio
-    from tests.test_morning_stage4_graph import TraceSubagents, _initial, _run_graph
-    prompts = {}
-    class Capture(TraceSubagents):
+    from tests.test_morning_stage4_graph import _initial, _run_graph
+
+    candidate = {"content": "核对项目状态", "destination": "daily_plan", "basis": "今日待办",
+                 "priority": "今日优先", "next_step": "列出待确认项",
+                 "personal_refs": ["daily_tasks:2"], "evidence_ids": ["daily_tasks:1", "daily_tasks:2"]}
+    seen = []
+
+    class Agent:
         def run(self, name, prompt, tools):
-            prompts[name] = prompt
-            return super().run(name, prompt, tools)
-    initial = _initial()
-    initial['personal']['daily_pending'] = [{'id': 2, 'source_id': 'daily_tasks:2', 'title': '待办证据XYZ'}]
-    asyncio.run(_run_graph(fclient, _deps(fclient, subagents=Capture()), initial))
-    for prompt in prompts.values():
-        assert '待办证据XYZ' in prompt and 'daily_pending' in prompt
-        # 只允许公开标题进入建议，不传摘要、链接或原始新闻结构。
-        assert 'news_items:1' not in prompt and '部署稳增长' not in prompt and 'https://example.com/d1' not in prompt
-        assert 'ai_daily' not in prompt
-    assert 'LangGraph 0.6 发布' in prompts['advice'] and 'LangGraph 0.6 发布' not in prompts['goal_analysis']
-    assert 'ai_daily' not in prompts['goal_analysis']
-    assert 'goal_analysis' in prompts['advice']
+            seen.append(name)
+            assert "待办证据XYZ" in prompt and "读论文" in prompt
+            for excluded in ("部署稳增长", "新增中断恢复", "LangGraph 0.6 发布", "example.com",
+                             "私有社区材料", "历史报告XYZ", "早期未完成XYZ", "更早笔记XYZ", "未来完成XYZ",
+                             "history_tasks", "report_versions:1", "goal_analysis"):
+                assert excluded not in prompt
+            if name == "evaluation":
+                status = "fact_error" if seen.count("evaluation") == 1 else "passed"
+                return json.dumps({"results": [{"index": 0, "status": status, "reason": "核对时间"}]})
+            return json.dumps({"advices": [candidate]})
+
+    state = _initial()
+    state["personal"]["daily_pending"] = [
+        {"source_id": "daily_tasks:2", "title": "待办证据XYZ", "task_date": "2026-11-10"},
+        {"source_id": "daily_tasks:3", "title": "早期未完成XYZ", "task_date": "2026-11-08"},
+    ]
+    state["personal"]["daily_done"].append(
+        {"source_id": "daily_tasks:4", "title": "未来完成XYZ", "done": True, "completed_at": state["window_end"]})
+    state["personal"]["history_tasks"] = [{"source_id": "report_versions:1", "title": "历史报告XYZ"}]
+    state["personal"]["book_notes"] = [{"source_id": "book_notes:1", "title": "更早笔记XYZ", "created_at": "2026-11-08"}]
+    state["community"] = {"results": [{"title": "私有社区材料"}]}
+    final = asyncio.run(_run_graph(fclient, _deps(fclient, subagents=Agent()), state))
+    assert seen == ["advice", "evaluation", "correction", "evaluation"]
+    assert final["evaluation_result"]["results"][0]["status"] == "passed"
+    assert "LangGraph 0.6 发布" in final["draft"]
 
 
 def test_missing_personal_never_triggers_evaluation(fclient):
@@ -138,27 +155,25 @@ def test_missing_personal_never_triggers_evaluation(fclient):
 
 
 
-def test_invalid_goal_evidence_and_unanchored_advice_rejected(fclient):
+def test_unanchored_advice_rejected(fclient):
     from tests.test_morning_stage4_graph import _initial
-    from app.morning_report.graph.workflow import node_goal_analysis, node_advice
+    from app.morning_report.graph.workflow import node_advice
+
     class Agent:
         def run(self, name, prompt, tools):
-            if name == 'goal_analysis':
-                return json.dumps({'current_state': {'content': '已完成不存在的项目', 'kind': 'confirmed', 'evidence_ids': ['fake:1']}})
-            return json.dumps({'advices': [{'content': '研究宏观产业政策', 'basis': '新闻', 'priority': '今日优先', 'personal_refs': [], 'evidence_ids': ['news_items:1'], 'next_step': '制定产业政策'}]})
-    state = _initial(); deps = _deps(fclient, subagents=Agent())
-    goal = node_goal_analysis(state, deps)['goal_result']
-    assert goal['analysis']['current_state']['kind'] == 'unknown'
-    state['goal_result'] = goal
-    result = node_advice(state, deps)['advice_result']
-    assert result['status'] == 'ok' and result['advices'] == [] and result['rejected_count'] == 1
+            return json.dumps({"advices": [{"content": "研究宏观产业政策", "basis": "新闻",
+                "destination": "daily_plan", "priority": "今日优先", "personal_refs": [],
+                "evidence_ids": ["news_items:1"], "next_step": "制定产业政策"}]})
+
+    result = node_advice(_initial(), _deps(fclient, subagents=Agent()))["advice_result"]
+    assert result["status"] == "ok" and result["advices"] == [] and result["rejected_count"] == 1
 
 
 def test_duplicate_completed_and_invented_estimates_filtered(fclient):
     from tests.test_morning_stage4_graph import _initial
     from app.morning_report.graph.workflow import node_advice
     state = _initial()
-    state['personal']['daily_pending'] = [{'source_id': 'daily_tasks:2', 'title': '未完成任务', 'done': False}]
+    state['personal']['daily_pending'] = [{'source_id': 'daily_tasks:2', 'title': '未完成任务', 'done': False, 'task_date': '2026-11-10'}]
     row = {'content': '推进已有任务', 'basis': '真实未完成任务', 'priority': '今日优先',
            'destination': 'daily_plan', 'personal_refs': ['daily_tasks:2'],
            'evidence_ids': ['daily_tasks:2'], 'next_step': '确认下一步方案', 'estimated_time': '10分钟', 'expected_value': '收益一万元'}
@@ -175,7 +190,7 @@ def test_advice_keeps_up_to_three_prioritized_actions(fclient):
     from app.morning_report.graph.workflow import node_advice
     from app.morning_report.graph import prompts
     state = _initial()
-    state['personal']['daily_pending'] = [{'source_id': 'daily_tasks:2', 'title': '未完成任务', 'done': False}]
+    state['personal']['daily_pending'] = [{'source_id': 'daily_tasks:2', 'title': '未完成任务', 'done': False, 'task_date': '2026-11-10'}]
     base = {'basis': '真实未完成任务', 'priority': '今日优先', 'destination': 'daily_plan',
             'personal_refs': ['daily_tasks:2'], 'evidence_ids': ['daily_tasks:2']}
     rows = [{**base, 'content': '行动一', 'next_step': '步骤一'},
@@ -217,21 +232,23 @@ def test_missing_personal_path_does_not_create_or_fallback(tmp_path):
 
 def test_news_and_report_ids_cannot_be_used_as_decision_evidence(fclient):
     from tests.test_morning_stage4_graph import _initial
-    from app.morning_report.graph.workflow import node_goal_analysis, node_advice, _evidence
+    from app.morning_report.graph.workflow import node_advice, _evidence
+
     state = _initial()
-    state['personal']['daily_pending'] = [{'source_id': 'daily_tasks:2', 'title': '待办', 'done': False}]
+    state["personal"]["daily_pending"] = [
+        {"source_id": "daily_tasks:2", "title": "待办", "task_date": "2026-11-10"},
+        {"source_id": "daily_tasks:3", "title": "早期任务", "task_date": "2026-11-08"},
+    ]
+
     class Agent:
-        evidence = {'goal_analysis': [{'source_id': 'report_versions:1'}]}
+        evidence = {"advice": [{"source_id": "report_versions:1"}, {"source_id": "daily_tasks:3"}]}
+
         def run(self, name, prompt, tools):
-            assert '部署稳增长' not in prompt and '新增中断恢复' not in prompt
-            if name == 'goal_analysis':
-                return json.dumps({'current_state': {'content': '新闻推断', 'kind': 'confirmed', 'evidence_ids': ['news_items:1']}})
-            return json.dumps({'advices': [{'content': '行动', 'basis': '新闻', 'priority': '今日优先',
-                'personal_refs': ['daily_tasks:2'], 'evidence_ids': ['news_items:1'], 'next_step': '开始'}]})
+            return json.dumps({"advices": [{"content": "行动", "basis": "新闻",
+                "destination": "daily_plan", "priority": "今日优先", "personal_refs": ["daily_tasks:2"],
+                "evidence_ids": ["news_items:1"], "next_step": "开始"}]})
+
     deps = _deps(fclient, subagents=Agent())
-    assert 'news_items:1' not in _evidence(state, deps, 'goal_analysis')
-    assert 'report_versions:1' not in _evidence(state, deps, 'goal_analysis')
-    goal = node_goal_analysis(state, deps)['goal_result']
-    assert goal['analysis']['current_state']['kind'] == 'unknown'
-    state['goal_result'] = {}
-    assert node_advice(state, deps)['advice_result']['advices'] == []
+    assert not {"news_items:1", "report_versions:1", "daily_tasks:3"} & _evidence(state, deps, "advice").keys()
+    result = node_advice(state, deps)["advice_result"]
+    assert result["advices"] == [] and result["rejected_count"] == 1

@@ -50,7 +50,7 @@ def test_missing_news_publishes_personal_report_with_specific_errors(fclient, mo
         stages = {row.stage: row for row in mr.execute(select(RunStage).where(RunStage.run_id == rid)).scalars()}
         assert stages["collect"].status == "warning" and stages["info_analysis"].status == "warning"
         snap = progress.snapshot(mr, rid)
-        assert snap["done_count"] == snap["total_count"] == 9
+        assert snap["done_count"] == snap["total_count"] == 8
         if all_missing:
             # 既无可读资讯也无候选建议：不创建版本，进度说明未发布及来源缺口。
             assert reports == [] and stages["publish"].status == "skipped"

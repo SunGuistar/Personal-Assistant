@@ -22,9 +22,9 @@ DATE = "2026-11-10"
 PERSONAL = {
     "daily_done": [],
     "daily_pending": [{"id": 9, "source_id": "daily_tasks:9", "title": "背英语单词",
-                       "done": False, "task_date": "2026-11-24"}],
+                       "done": False, "task_date": DATE}],
     "today_pending": [{"id": 9, "source_id": "daily_tasks:9", "title": "背英语单词",
-                       "done": False, "task_date": "2026-11-24"}],
+                       "done": False, "task_date": DATE}],
     "longterm_on_hold": [{"id": 7, "source_id": "long_term_plans:7", "title": "英语口语计划",
                           "status": "on_hold"}],
     "important_infos": [{"id": 3, "source_id": "important_infos:3", "title": "重要安排",

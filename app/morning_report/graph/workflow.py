@@ -1,7 +1,6 @@
 """LangGraph 晨报工作流（V0.6 §五 / V0.6.1 §3.2）。
 
-结构：新闻整理 → 个人上下文 → GoalAnalysis → ActionSuggest → 主编
-      → 发布(幂等主报告)。
+结构：资讯整理 → 个人上下文 → 目标分析与行动建议 → 独立评估 → 组装发布。
 LLM 与 Subagent 经 WorkflowDeps 注入：生产用真实现，测试用假实现（图结构始终真实）。
 """
 
@@ -43,7 +42,7 @@ class SubagentRunner(Protocol):
 
 
 class WorkflowDeps:
-    def __init__(self, llm: LlmChat | None, subagents: SubagentRunner, mr_session_factory,
+    def __init__(self, llm: LlmChat | None, subagents: SubagentRunner | None, mr_session_factory,
                  run_id: int, prompt_version: str = prompts.PROMPT_VERSION):
         self.llm = llm
         self.subagents = subagents
@@ -226,28 +225,18 @@ def node_personal_analysis(state: MRState, deps: WorkflowDeps) -> dict:
 
 
 def _decision_context(state):
-    personal = dict(state.get("personal", {}))
-    if "source_meta" in personal:
-        personal["source_meta"] = {k: v for k, v in personal["source_meta"].items() if k != "database_path"}
+    from ..services.hub_readonly import decision_personal
     from ..services.personal_conflicts import detect
-    return {"personal": personal, "goal_analysis": state.get("goal_result"),
-            "conflicts": detect(personal),
+    personal = decision_personal(state.get("personal", {}), state["window_start"], state["window_end"])
+    return {"personal": personal, "conflicts": detect(personal),
             "window_start": state["window_start"], "window_end": state["window_end"]}
-
-
-def _advice_context(state):
-    """建议可见的冻结输入：个人记录、冲突、已采集标题与已检索社区资料。"""
-
-    context = _decision_context(state)
-    context["news_titles"] = [n.get("title") for n in (state.get("news") or [])][:20]
-    context["ai_news_titles"] = [n.get("title") for n in (state.get("ai_daily") or [])][:10]
-    context["community"] = state.get("community") or {}
-    return context
 
 
 def _evidence(state, deps, stage):
     from ..services.decision_tools import evidence_records
-    records = evidence_records(state.get("personal", {}))
+    from ..services.hub_readonly import decision_personal
+    personal = decision_personal(state.get("personal", {}), state["window_start"], state["window_end"])
+    records = evidence_records(personal)
     for record in getattr(deps.subagents, "evidence", {}).get(stage, []):
         if record.get("source_id") in records:
             records[record["source_id"]] = record
@@ -268,55 +257,6 @@ def _subagent_error_summary(exc: Exception) -> str:
     if code == "AllocationQuota.FreeTierOnly":
         return "免费额度已耗尽，供应商当前仅允许使用免费额度（AllocationQuota.FreeTierOnly）"
     return type(exc).__name__
-
-
-def node_goal_analysis(state: MRState, deps: WorkflowDeps) -> dict:
-    check_cancel(deps.cancel_token)
-    deps.progress and deps.progress.stage_started("goal_analysis")
-    try:
-        content = deps.subagents.run("goal_analysis", prompts.GOAL_ANALYSIS.format(
-            context=json.dumps(_decision_context(state), ensure_ascii=False)), tools=_agent_tools(deps, "goal_analysis"))
-        data = _json_of(content)
-        records = _evidence(state, deps, "goal_analysis")
-        gaps = list(data.get("data_gaps") or [])
-        for field in ("current_state", "progress", "risks", "goal_observations", "associations", "questions"):
-            values = [data.get(field)] if field == "current_state" else data.get(field, [])
-            if not isinstance(values, list):
-                raise ValueError("invalid goal schema")
-            cleaned = []
-            for value in values:
-                if not isinstance(value, dict):
-                    continue
-                refs = value.get("evidence_ids") or []
-                if value.get("kind") not in ("confirmed", "analysis", "unknown") or not refs or any(ref not in records for ref in refs):
-                    value = {"content": value.get("content", ""), "kind": "unknown", "evidence_ids": []}
-                    gaps.append("部分判断缺少有效来源，标为尚未证实")
-                cleaned.append(value)
-            data[field] = (cleaned[0] if cleaned else {"content": "系统尚未取得足够证据", "kind": "unknown", "evidence_ids": []}) if field == "current_state" else cleaned
-        if not any(key.startswith(("daily_tasks:", "long_term_plans:", "important_infos:", "memos:")) for key in records):
-            data["current_state"] = {"content": "系统未取得相关个人记录，无法判断实际进展；不代表没有发生或没有进展", "kind": "unknown", "evidence_ids": []}
-            gaps.append("个人数据缺失")
-        data["data_gaps"] = list(dict.fromkeys(gaps))
-        from ..services.report_assembly import validate_yesterday
-        yesterday_error = None
-        if "yesterday_report" in data:
-            data["yesterday_report"] = validate_yesterday(data["yesterday_report"], records)
-        else:
-            yesterday_error = "目标分析未返回我的昨日内容"
-
-        result = {"status": "ok", "analysis": data, "content": json.dumps(data, ensure_ascii=False)}
-        if yesterday_error:
-            result["yesterday_error"] = yesterday_error
-    except Exception as exc:
-        from ..services.cancel import GenerationCancelled
-        if isinstance(exc, GenerationCancelled):
-            raise
-        result = {"status": "failed", "analysis": {}, "content": "系统未能取得目标分析，不能据此判断个人进展", "error": _subagent_error_summary(exc)}
-    deps.progress and deps.progress.stage_completed("goal_analysis", status="success" if result["status"] == "ok" else "failed",
-        summary="个人目标分析完成" if result["status"] == "ok" else "目标分析失败，已明确降级",
-        reason=result.get("error", ""),
-        data={"tool_calls": getattr(deps.subagents, "last_tool_calls", {}).get("goal_analysis", 0)})
-    return {"goal_result": result}
 
 
 ADVICE_DESTINATIONS = {"daily_plan": "每日计划", "long_term_plan": "长期计划", "memo": "随手备忘"}
@@ -359,14 +299,12 @@ def _advice_reason_kind(personal: dict, *, failed: bool, rejected: int) -> str |
     return "insufficient_evidence"
 
 
-def _validate_advices(raw_advices, records: dict,
-                      community_items: list[dict] | None = None) -> tuple[list[dict], int]:
-    """校验候选建议：去向、优先级、个人依据、证据、社区引用与完成状态；最多保留三条。"""
+def _validate_advices(raw_advices, records: dict) -> tuple[list[dict], int]:
+    """仅接受本轮个人依据，校验去向、优先级与完成状态，最多保留三条。"""
 
     if not isinstance(raw_advices, list):
         return [], 1
     personal_ids = {key for key in records if key.startswith(PERSONAL_PREFIXES)}
-    community_index = {item.get("id"): item for item in (community_items or [])}
     kept, rejected, seen = [], 0, set()
     for order, item in enumerate(raw_advices):
         if not isinstance(item, dict):
@@ -385,8 +323,8 @@ def _validate_advices(raw_advices, records: dict,
             and all(ref in personal_ids for ref in refs)
             and isinstance(evidence_ids, list) and evidence_ids
             and all(ref in records for ref in evidence_ids)
-            and isinstance(community_refs, list)
-            and all(ref in community_index for ref in community_refs)
+            and not community_refs
+            and not item.get("community")
         )
         if not valid:
             rejected += 1
@@ -403,7 +341,6 @@ def _validate_advices(raw_advices, records: dict,
         item["expected_value"] = item.get("expected_value") if item.get("value_basis") else None
         item["destination_label"] = ADVICE_DESTINATIONS[item["destination"]]
         item["evidence"] = _advice_evidence(records, evidence_ids)
-        item["community"] = [dict(community_index[ref]) for ref in community_refs]
         item["_order"] = order
         kept.append(item)
     kept.sort(key=lambda item: (ADVICE_PRIORITY_ORDER[item["priority"]], item["_order"]))
@@ -418,16 +355,15 @@ def node_advice(state: MRState, deps: WorkflowDeps) -> dict:
     deps.progress and deps.progress.stage_started("advice")
     try:
         content = deps.subagents.run("advice", prompts.ADVICE.format(
-            context=json.dumps(_advice_context(state), ensure_ascii=False)), tools=_agent_tools(deps, "advice"))
+            context=json.dumps(_decision_context(state), ensure_ascii=False)), tools=_agent_tools(deps, "advice"))
         data = _json_of(content)
         records = _evidence(state, deps, "advice")
         raw_advices = data.get("advices")
         if not isinstance(raw_advices, list):
             raise ValueError("invalid advice schema")
-        community = state.get("community") or {}
-        kept, rejected = _validate_advices(raw_advices, records, community.get("results") or [])
+        kept, rejected = _validate_advices(raw_advices, records)
         result = {"status": "ok", "advices": kept, "note": str(data.get("note") or ""),
-                  "rejected_count": rejected, "reason_kind": None, "community": community}
+                  "rejected_count": rejected, "reason_kind": None}
         if not kept:
             result["reason_kind"] = _advice_reason_kind(
                 state.get("personal", {}), failed=False, rejected=rejected)
@@ -445,8 +381,6 @@ def node_advice(state: MRState, deps: WorkflowDeps) -> dict:
         reason=result.get("error", ""),
         data={"advice_count": len(result["advices"]), "rejected_count": result.get("rejected_count", 0),
               "reason_kind": result.get("reason_kind"),
-              "community_status": (state.get("community") or {}).get("status"),
-              "community_refs": sum(len(item.get("community") or []) for item in result["advices"]),
               "tool_calls": getattr(deps.subagents, "last_tool_calls", {}).get("advice", 0)})
     return {"advice_result": result}
 
@@ -471,18 +405,14 @@ def _evaluation_verdicts(value: dict, count: int) -> list[dict]:
 
 def _evaluation_payload(state: MRState, advices: list[dict]) -> dict:
     context = _decision_context(state)
-    community = state.get("community") or {}
     return {
         "personal": context["personal"],
         "conflicts": context["conflicts"],
-        "news_titles": [n.get("title") for n in (state.get("news") or [])][:20]
-        + [n.get("title") for n in (state.get("ai_daily") or [])][:10],
-        "community": community,
         "advices": [{
             "index": index, "content": item.get("content"),
             "destination": item.get("destination"), "basis": item.get("basis"),
             "next_step": item.get("next_step"), "priority": item.get("priority"),
-            "evidence": item.get("evidence"), "community": item.get("community") or [],
+            "evidence": item.get("evidence"),
         } for index, item in enumerate(advices)],
     }
 
@@ -505,9 +435,7 @@ def _correct_advices(deps: WorkflowDeps, state: MRState, records: dict,
     payload["fact_errors"] = [{"index": index, "reason": reason} for index, reason in fact_errors]
     content = deps.subagents.run("correction", prompts.CORRECTION.format(
         context=json.dumps(payload, ensure_ascii=False)), tools=[])
-    community = state.get("community") or {}
-    corrected, rejected = _validate_advices(_json_of(content).get("advices"), records,
-                                            community.get("results") or [])
+    corrected, rejected = _validate_advices(_json_of(content).get("advices"), records)
     if rejected or len(corrected) != len(advices):
         return None
     return corrected
@@ -676,12 +604,15 @@ def node_editor(state: MRState, deps: WorkflowDeps) -> dict:
     check_cancel(deps.cancel_token)
     deps.progress and deps.progress.stage_started("editor")
     from ..services.report_assembly import advice_section
-    advice = advice_section(state.get("advice_result", {}))
+    news_only = state.get("generation_mode") == "news_only"
     ai_block = assemble_ai_list(state.get("ai_daily", []))
     if state.get("news_errors", {}).get("ai"):
         ai_block = "资讯暂缺：" + state["news_errors"]["ai"] + ("\n\n" + ai_block if state.get("ai_daily") else "")
     generated_at = datetime.now(CST).isoformat(timespec="seconds")
-    information = "内容窗口：" + str(state.get("window_start", "")) + " ~ " + str(state.get("window_end", "")) + "。\n\n来源：中新网官方热点排行、AIHOT 当期日报与本轮个人记录。\n\n生成时间：" + generated_at
+    sources = "中新网官方热点排行、AIHOT 当期日报"
+    if not news_only:
+        sources += "与本轮个人记录"
+    information = "内容窗口：" + str(state.get("window_start", "")) + " ~ " + str(state.get("window_end", "")) + "。\n\n来源：" + sources + "。\n\n生成时间：" + generated_at
     notes = list(dict.fromkeys(state.get("coverage_notes", [])))
     if notes:
         information += "\n\n采集说明：" + "；".join(notes)
@@ -690,7 +621,10 @@ def node_editor(state: MRState, deps: WorkflowDeps) -> dict:
         "## 一、开篇速览", assemble_overview(state),
         "## 二、重要资讯", "### 国内", _source_news_block(state, "domestic"),
         "### 国际", _source_news_block(state, "international"), "### AI", ai_block,
-        "## 三、今日建议", advice, "## 四、信息说明", information,
+        *(["## 三、信息说明"] if news_only else [
+            "## 三、今日建议", advice_section(state.get("advice_result", {})), "## 四、信息说明",
+        ]),
+        information,
     ])
     deps.progress and deps.progress.stage_completed(
         "editor", summary=f"程序组装正文 {len(draft)} 字，不调用模型",
@@ -723,7 +657,10 @@ def _unpublished_reason(state: MRState) -> str:
     if errors:
         parts.append("资讯缺口：" + "；".join(str(value) for value in errors.values()))
     advice = state.get("advice_result") or {}
-    if advice.get("status") == "failed":
+    if state.get("generation_mode") == "news_only":
+        if not parts:
+            parts.append("没有可发布的资讯")
+    elif advice.get("status") == "failed":
         parts.append("建议分析失败")
     elif not advice.get("advices"):
         parts.append("没有可发布的建议")
@@ -741,10 +678,11 @@ def node_publish(state: MRState, deps: WorkflowDeps) -> dict:
     from ..services.progress import PUBLISHABLE_RUN_STATUS, _now, complete_publication_stage
     from ..services.report_news_content import build_news_content
 
+    advice = state.get("advice_result") or {}
     degraded = (
         state.get("coverage_notes")
         or state.get("personal", {}).get("source_meta", {}).get("status") in ("failed", "empty")
-        or any(state[key].get("status") == "failed" for key in ("goal_result", "advice_result"))
+        or advice.get("status") == "failed"
         or (state.get("evaluation_result") or {}).get("status") == "failed"
     )
     status = "degraded" if degraded and state.get("generation_mode") != "reassemble" else "success"
@@ -756,7 +694,6 @@ def node_publish(state: MRState, deps: WorkflowDeps) -> dict:
         ).values(status=status, finished_at=finished_at, snapshot_id=state["snapshot_id"]))
         if not claimed.rowcount and (deps.progress is not None or mr.get(RunRecord, state["run_id"]) is not None):
             raise GenerationCancelled()
-        advice = state.get("advice_result") or {}
         if _readable_news_count(state) == 0 and not (advice.get("advices") or []):
             reason = _unpublished_reason(state)
             stage = mr.scalar(sqla_select(RunStage).where(
@@ -793,9 +730,9 @@ def node_publish(state: MRState, deps: WorkflowDeps) -> dict:
                     for key in ("news", "ai_daily", "coverage_notes", "news_errors")},
                 "assembly_personal": {"daily_done": state.get("personal", {}).get("daily_done", [])},
                 "personal_summary": state.get("personal_summary", ""),
-                "goal": state["goal_result"],
-                "advice": state["advice_result"],
-                "evaluation": state.get("evaluation_result", {}),
+                **({"goal": state["goal_result"]} if state.get("goal_result") is not None else {}),
+                **({"advice": advice, "evaluation": state.get("evaluation_result", {})}
+                   if state.get("generation_mode") != "news_only" else {}),
             },
             content_md=state["draft"],
             window_start=state["window_start"], window_end=state["window_end"],
@@ -824,7 +761,6 @@ def build_workflow(deps: WorkflowDeps):
     g = StateGraph(MRState)
     g.add_node("info_analysis", _async(node_info_analysis, deps))
     g.add_node("personal_analysis", _async(node_personal_analysis, deps))
-    g.add_node("goal_analysis", _async(node_goal_analysis, deps))
     g.add_node("advice", _async(node_advice, deps))
     g.add_node("evaluate", _async(node_evaluate, deps))
     g.add_node("editor", _async(node_editor, deps))
@@ -832,8 +768,7 @@ def build_workflow(deps: WorkflowDeps):
 
     g.set_entry_point("info_analysis")
     g.add_edge("info_analysis", "personal_analysis")
-    g.add_edge("personal_analysis", "goal_analysis")
-    g.add_edge("goal_analysis", "advice")
+    g.add_edge("personal_analysis", "advice")
     g.add_edge("advice", "evaluate")
     g.add_edge("evaluate", "editor")
     g.add_edge("editor", "publish")

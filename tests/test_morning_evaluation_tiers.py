@@ -18,7 +18,7 @@ from tests.test_morning_stage4_graph import _deps, _initial
 CST = timezone(timedelta(hours=8))
 PERSONAL = {
     "daily_pending": [{"id": 9, "source_id": "daily_tasks:9", "title": "背英语单词",
-                       "done": False, "task_date": "2026-11-24"}],
+                       "done": False, "task_date": "2026-11-10"}],
     "source_meta": {"status": "ok"},
 }
 

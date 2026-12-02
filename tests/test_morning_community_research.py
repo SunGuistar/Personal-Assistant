@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""T09 公开社区检索：主题隐私、按主题缓存、建议引用与评估核对。"""
+"""旧社区检索组件和报告兼容，以及新生成禁用社区搜索。"""
 
 from __future__ import annotations
 
@@ -12,8 +12,7 @@ from sqlalchemy import select
 
 from app.morning_report.adapters import community
 from app.morning_report.config import MRSettings
-from app.morning_report.graph import prompts
-from app.morning_report.graph.workflow import node_advice, node_evaluate
+from app.morning_report.graph.workflow import node_advice
 from app.morning_report.models import NewsItem, RunRecord
 from app.morning_report.services import community_research, news_pipeline, report_service
 from app.morning_report.services.report_assembly import advice_section
@@ -124,7 +123,7 @@ def test_search_failure_is_reported_and_advice_still_possible(fclient, monkeypat
     assert result["status"] == "failed" and "检索失败" in result["reason"]
 
     state = _initial()
-    state["personal"] = PERSONAL
+    state["personal"] = {**PERSONAL, "today_pending": [dict(PERSONAL["today_pending"][0], task_date=state["report_date"])]}
     state["community"] = result
     state["advice_result"] = {"status": "ok", "advices": []}
 
@@ -138,12 +137,12 @@ def test_search_failure_is_reported_and_advice_still_possible(fclient, monkeypat
 
     out = node_advice(state, _deps(fclient, subagents=Agent()))["advice_result"]
     assert len(out["advices"]) == 1
-    assert "社区检索：" in advice_section(out) and "检索失败" in advice_section(out)
+    assert "社区检索：" not in advice_section(out)
 
 
 def _community_state() -> dict:
     state = _initial()
-    state["personal"] = PERSONAL
+    state["personal"] = {**PERSONAL, "today_pending": [dict(PERSONAL["today_pending"][0], task_date=state["report_date"])]}
     state["community"] = {
         "status": "ok",
         "reason": "",
@@ -154,22 +153,13 @@ def _community_state() -> dict:
     return state
 
 
-def test_advice_cites_community_with_verifiable_link(fclient):
+def test_old_advice_keeps_community_link_for_display():
     state = _community_state()
-
-    class Agent:
-        def run(self, name, prompt, tools):
-            assert "https://bbs.example.com/1" in prompt and "community:1" in prompt
-            return json.dumps({"advices": [{
-                "content": "按社区方法练习口语", "destination": "daily_plan",
-                "basis": "社区讨论与今日口语备考待办相关", "priority": "今日优先",
-                "personal_refs": ["daily_tasks:1"], "evidence_ids": ["daily_tasks:1"],
-                "community_refs": ["community:1"], "next_step": "跟读十分钟"}]})
-
-    out = node_advice(state, _deps(fclient, subagents=Agent()))["advice_result"]
-    item = out["advices"][0]
-    assert item["community"][0]["url"] == "https://bbs.example.com/1"
-    text = advice_section(out)
+    text = advice_section({"status": "ok", "advices": [{
+        "content": "按社区方法练习口语", "destination": "daily_plan",
+        "basis": "社区讨论与今日口语备考待办相关", "priority": "今日优先",
+        "next_step": "跟读十分钟", "community": state["community"]["results"],
+    }]})
     assert "[社区讨论：口语练习方法](https://bbs.example.com/1)" in text
     assert "依据：社区讨论与今日口语备考待办相关" in text
 
@@ -187,28 +177,6 @@ def test_invalid_community_reference_rejects_candidate(fclient):
 
     result = node_advice(state, _deps(fclient, subagents=Agent()))["advice_result"]
     assert result["advices"] == [] and result["reason_kind"] == "analysis_failed"
-
-
-def test_evaluation_receives_community_links_and_instructions(fclient):
-    state = _community_state()
-    state["advice_result"] = {"status": "ok", "advices": [{
-        "content": "按社区方法练习口语", "destination": "daily_plan",
-        "basis": "社区讨论与今日待办相关", "priority": "今日优先",
-        "personal_refs": ["daily_tasks:1"], "evidence_ids": ["daily_tasks:1"],
-        "evidence": [{"source_id": "daily_tasks:1", "title": "准备口语考试",
-                      "status": "未完成", "time": "2026-11-24"}],
-        "community": state["community"]["results"],
-    }]}
-    prompts_seen: list[str] = []
-
-    class Agent:
-        def run(self, name, prompt, tools):
-            prompts_seen.append(prompt)
-            return json.dumps({"results": [{"index": 0, "status": "passed", "reason": ""}]})
-
-    node_evaluate(state, _deps(fclient, subagents=Agent()))
-    assert "https://bbs.example.com/1" in prompts_seen[0]
-    assert "社区" in prompts.EVALUATION_SYSTEM and "不独立验证" in prompts.EVALUATION_SYSTEM
 
 
 def _seed_collect(mr) -> None:
@@ -230,7 +198,7 @@ class SnapshotCaptured(Exception):
     pass
 
 
-def test_generation_searches_once_and_reuses_on_next_run(fclient, monkeypatch):
+def test_generation_does_not_search_community(fclient, monkeypatch):
     calls = {"count": 0}
 
     def respond(request):
@@ -245,7 +213,7 @@ def test_generation_searches_once_and_reuses_on_next_run(fclient, monkeypatch):
 
     monkeypatch.setattr(report_service, "_execute", execute)
     sf = fclient.app.state.mr_session_factory
-    with respx.mock() as mock:
+    with respx.mock(assert_all_called=False) as mock:
         mock.get(SEARCH_URL).mock(side_effect=respond)
         with sf() as mr:
             _seed_collect(mr)
@@ -260,8 +228,5 @@ def test_generation_searches_once_and_reuses_on_next_run(fclient, monkeypatch):
                         deps_override=_deps(fclient, run_id=run.id),
                         personal_ctx_override=PERSONAL)
 
-    assert captured[0]["community"]["status"] == "ok"
-    assert captured[0]["community"]["results"][0]["url"] == "https://bbs.example.com/1"
-    first_calls = calls["count"]
-    assert captured[1]["community"]["reused_topics"]
-    assert calls["count"] == first_calls  # 同日同主题复用，不重复请求
+    assert len(captured) == 2 and all("community" not in state for state in captured)
+    assert calls["count"] == 0
