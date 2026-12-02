@@ -13,17 +13,17 @@ const DialogContent = React.forwardRef<
   React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content>
 >(({ className, children, ...props }, ref) => (
   <DialogPrimitive.Portal>
-    <DialogPrimitive.Overlay className="fixed inset-0 z-40 bg-black/40" />
+    <DialogPrimitive.Overlay className="fixed inset-0 z-40 bg-neutral-950/25" />
     <DialogPrimitive.Content
       ref={ref}
       className={cn(
-        "fixed left-1/2 top-1/2 z-50 w-[calc(100vw-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-lg border border-neutral-200 bg-white p-4 shadow-lg focus:outline-none",
+        "fixed left-1/2 top-1/2 z-50 w-[calc(100vw-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 paper-sheet paper-dialog p-4 focus:outline-none",
         className
       )}
       {...props}
     >
       {children}
-      <DialogPrimitive.Close className="absolute right-3 top-3 rounded-md p-1 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-600">
+      <DialogPrimitive.Close className="absolute right-3 top-3 rounded-md p-1 text-neutral-500 transition-colors hover:bg-neutral-150 hover:text-neutral-900">
         <X className="h-4 w-4" />
         <span className="sr-only">关闭</span>
       </DialogPrimitive.Close>
@@ -41,7 +41,7 @@ function DialogTitle({
   ...props
 }: React.ComponentPropsWithoutRef<typeof DialogPrimitive.Title>) {
   return (
-    <DialogPrimitive.Title className={cn("text-base font-semibold", className)} {...props} />
+    <DialogPrimitive.Title className={cn("font-display text-base font-bold", className)} {...props} />
   );
 }
 

@@ -47,9 +47,9 @@ export function StoragePage() {
     <nav aria-label="存储浏览子模块" className="flex flex-wrap gap-2">
       {([{ id: "overview", label: "存储概览" }, { id: "details", label: "存储明细" }] as const).map(item =>
         <button key={item.id} aria-pressed={view === item.id} onClick={() => setView(item.id)}
-          className={`rounded-md px-4 py-2 text-sm ${view === item.id ? "bg-indigo-50 font-medium text-indigo-700" : "text-neutral-500 hover:bg-neutral-100"}`}>{item.label}</button>)}
+          className={`paper-tab px-4 py-2 text-sm ${view === item.id ? "paper-tab-active" : "text-neutral-700"}`}>{item.label}</button>)}
     </nav>
-    <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border bg-white p-4 xl:p-5">
+    <div className="flex flex-wrap items-center justify-between gap-4 paper-sheet p-4 xl:p-5">
       <div><h2 className="text-sm text-neutral-500">已知总占用</h2><p className="mt-1 text-3xl font-semibold tabular-nums">{data ? storageSize(total) : "—"}</p>
         <p className="mt-2 text-xs text-neutral-500">{data ? `最近统计：${new Date(data.checked_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}` : "正在读取存储信息…"}</p></div>
       <Button variant="outline" disabled={query.isFetching} onClick={() => void query.refetch()}><RefreshCw className={`mr-2 h-4 w-4 ${query.isFetching ? "animate-spin" : ""}`} />{query.isFetching ? "统计中" : "刷新"}</Button>
@@ -57,7 +57,7 @@ export function StoragePage() {
     {query.isError && <p role="alert" className="text-sm text-red-600">统计未完成：{query.error instanceof Error ? query.error.message : "请重试"}。{data && "下方保留上次结果。"}</p>}
     {data && <>
       {view === "overview" ? <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,24rem),1fr))] gap-4">
-        <section className="min-w-0 rounded-xl border bg-white p-4 xl:p-5"><h3 className="mb-5 text-sm font-semibold">按类型占用</h3>
+        <section className="min-w-0 paper-sheet p-4 xl:p-5"><h3 className="mb-5 text-sm font-semibold">按类型占用</h3>
           <div className="flex flex-wrap items-center justify-around gap-5">
             <div role="img" aria-label={`类型占比，已知总占用 ${storageSize(total)}`} className="flex aspect-square w-[clamp(8rem,18vw,12rem)] shrink-0 items-center justify-center rounded-full" style={{ background: gradient }}>
               <div className="flex h-3/4 w-3/4 flex-col items-center justify-center rounded-full bg-white"><span className="text-xs text-neutral-500">已知总占用</span><span className="mt-1 font-semibold">{storageSize(total)}</span></div>
@@ -68,14 +68,14 @@ export function StoragePage() {
             </div>)}</div>
           </div>
         </section>
-        <section className="min-w-0 rounded-xl border bg-white p-4 xl:p-5"><h3 className="mb-4 text-sm font-semibold">存储大小排行 <span className="font-normal text-neutral-400">前 10 项</span></h3>
+        <section className="min-w-0 paper-sheet p-4 xl:p-5"><h3 className="mb-4 text-sm font-semibold">存储大小排行 <span className="font-normal text-neutral-400">前 10 项</span></h3>
           <div className="space-y-2">{ranked.map(i => <button key={i.id} className="block w-full rounded px-1 py-0.5 text-left hover:bg-neutral-50" onClick={() => setSelected(i)} title={`${i.name}：${storageSize(i.size_bytes)}`}>
             <div className="mb-1 flex justify-between gap-2 text-xs"><span className="min-w-0 truncate">{i.name}</span><span className="shrink-0 tabular-nums text-neutral-500">{storageSize(i.size_bytes)}</span></div>
             <div className="h-2 rounded bg-neutral-100"><div className="h-2 rounded" style={{ width: `${i.size_bytes! / ranked[0].size_bytes! * 100}%`, background: TYPES[i.storage_type].color }} /></div>
           </button>)}{!ranked.length && <p className="text-sm text-neutral-500">暂无可展示的占用数据</p>}</div>
         </section>
       </div> :
-      <section className="min-w-0 rounded-xl border bg-white">
+      <section className="min-w-0 paper-sheet">
         <div className="flex items-center justify-between border-b px-5 py-3"><h3 className="text-sm font-semibold">存储明细</h3>
           <select aria-label="筛选存储类型" className="rounded border px-2 py-1 text-sm" value={filter} onChange={e => setFilter(e.target.value as StorageType | "all")}>
             <option value="all">全部类型</option>{Object.entries(TYPES).map(([key, type]) => <option key={key} value={key}>{type.label}</option>)}

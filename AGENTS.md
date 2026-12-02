@@ -23,6 +23,7 @@
 
 - 前端只通过 `/api/*` 访问后端，禁止直连数据库或执行系统命令。后端放在 `app/`，路由保持轻薄，业务进 `services/`，服务层不依赖 FastAPI 对象，外部系统经 `adapters/` 封装。宿主长任务走 `app/tasks/` 状态机，禁止在请求线程执行长任务。
 - 前端放在 `web/src/`，组件用 `PascalCase.tsx`、hooks 用 `useXxx.ts`。启动器在 `launcher/`。后端文件、函数、字段及 API 出入参用 `snake_case`，类用 `PascalCase`，常量用 `UPPER_SNAKE`。
+- **前端视觉采用潦草手绘涂鸦风。** 新增或调整 UI 时复用[全局主题](web/src/index.css)和公共控件，沿用暖白点阵纸、粉彩纸签、不规则墨线和错位硬阴影。纯视觉调整保留页面布局、导航顺序和操作流程，状态与警告沿用各自的语义颜色。
 - 数据表用复数 `snake_case`，主键用 `id`，时间字段用 `created_at`、`updated_at`（ISO 8601 文本）。状态用短字符串，`tasks.status` 统一为 `pending/running/success/failed`，清理逐项状态查技术架构。
 - 不引入微服务、消息队列或常驻守护进程，不擅自添加重依赖。未获用户明确批准，不将后续规划排入当前任务或提前实现。
 - 计划管理固定为默认首页 `/` 和主导航第一项。其他导航与数据管理分组见产品需求。

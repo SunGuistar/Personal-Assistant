@@ -92,13 +92,13 @@ export function PlansPage() {
         </div>
         {/* 重要信息与随手备忘仅在此页面展示（原为全局右栏） */}
         <div className="flex flex-col gap-4">
-          <div className="flex max-h-[38vh] flex-col overflow-hidden rounded-lg border border-neutral-200 bg-white">
+          <div className="flex max-h-[38vh] flex-col overflow-hidden paper-sheet">
             <ImportantInfosPanel />
           </div>
-          <div className="flex max-h-[60vh] flex-col overflow-hidden rounded-lg border border-neutral-200 bg-white">
+          <div className="flex max-h-[60vh] flex-col overflow-hidden paper-sheet">
             <MemosPanel />
           </div>
-          <div className="flex max-h-[40vh] flex-col overflow-hidden rounded-lg border border-neutral-200 bg-white">
+          <div className="flex max-h-[40vh] flex-col overflow-hidden paper-sheet">
             <DailyQuestionsPanel />
           </div>
         </div>
@@ -160,7 +160,7 @@ function DailyPanel({
   // 今日 + 更早日期未完成可自由穿插；已完成置底；逾期任务带原始日期徽标。
 
   return (
-    <section className="rounded-lg border border-neutral-200 bg-white p-4">
+    <section className="paper-sheet p-4">
       <div className="mb-3 flex items-center justify-between">
         <h2 className="text-sm font-semibold">每日计划 · {date}</h2>
         <Button size="sm" variant="outline" onClick={() => setHistoryOpen(true)}>
@@ -474,7 +474,7 @@ function PlansPanel({ plans }: { plans: Plan[] }) {
   };
 
   return (
-    <section className="rounded-lg border border-neutral-200 bg-white p-4">
+    <section className="paper-sheet p-4">
       <div className="mb-3 flex items-center justify-between">
         <h2 className="text-sm font-semibold">长期计划</h2>
         <div className="flex gap-2">

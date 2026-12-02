@@ -318,7 +318,7 @@ function BookCard({
   const updateBook = useUpdateBook();
 
   return (
-    <div className={`rounded-lg border border-neutral-200 bg-white p-4 ${importantRowClass(book.is_important)}`}>
+    <div className={`paper-sheet p-4 ${importantRowClass(book.is_important)}`}>
       <div className="flex items-start gap-2">
         <StarButton
           important={book.is_important}

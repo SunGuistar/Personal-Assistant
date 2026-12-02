@@ -96,10 +96,10 @@ export function MorningReportPage() {
                 key={key}
                 onClick={() => setTab(key)}
                 className={cn(
-                  "rounded-t-md px-4 py-2 text-sm",
+                  "paper-tab px-4 py-2 text-sm",
                   tab === key
-                    ? "bg-neutral-900 text-neutral-50 dark:bg-neutral-100 dark:text-neutral-900"
-                    : "text-neutral-600 hover:bg-neutral-100 dark:text-neutral-400 dark:hover:bg-neutral-800",
+                    ? "paper-tab-active"
+                    : "text-neutral-700",
                 )}
               >
                 {label}
@@ -540,7 +540,7 @@ function StagePopover({ stage, onClose, onCopied, copied }: {
     )).then(onCopied).catch(() => undefined);
   };
   return (
-    <div className="absolute inset-x-2 bottom-2 top-10 z-10 flex flex-col rounded-md border border-neutral-200 bg-white shadow-lg">
+    <div className="absolute inset-x-2 bottom-2 top-10 z-10 flex flex-col paper-sheet">
       <header className="flex items-center justify-between border-b border-neutral-100 px-3 py-2">
         <div>
           <h3 className="text-sm font-medium">{stage.title}</h3>
@@ -648,7 +648,7 @@ function HistoryModal({ date, versionNo, onClose }: {
       aria-modal="true"
     >
       <div
-        className="flex h-[80vh] w-full max-w-3xl flex-col rounded-lg border border-neutral-200 bg-white shadow-xl"
+        className="flex h-[80vh] w-full max-w-3xl flex-col paper-sheet paper-dialog"
         onClick={(e) => e.stopPropagation()}
       >
         <header className="flex items-center justify-between border-b border-neutral-200 px-5 py-3">

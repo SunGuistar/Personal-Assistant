@@ -86,7 +86,7 @@ describe("App 骨架", () => {
     expect(await screen.findByRole("heading", {name:"数据管理"})).toBeInTheDocument();
     expect(screen.getByRole("navigation", {name:"数据管理功能"})).toHaveTextContent("GitHub微信助手清理审核");
     expect(screen.getByRole("link", {name:"清理审核"})).toHaveAttribute("href", "/cleanup");
-    expect(screen.getByRole("link", {name:"数据管理"})).toHaveClass("bg-neutral-900");
+    expect(screen.getByRole("link", {name:"数据管理"})).toHaveClass("paper-tab-active");
   });
 
   it("其他页面不展示重要信息与随手备忘", async () => {
