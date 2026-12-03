@@ -177,7 +177,7 @@ describe("MorningReportPage", () => {
     expect(ids[1]).not.toBe(ids[0]);
   });
 
-  it("默认轻档，可切换档位并随生成提交", async () => {
+  it("取消仅采集新闻后启用评估档位，默认轻档且可切换", async () => {
     const bodies: Array<Record<string, unknown>> = [];
     const base = makeFetchMock();
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -189,11 +189,14 @@ describe("MorningReportPage", () => {
     }));
     renderPage();
     const select = await screen.findByLabelText("评估档位");
+    fireEvent.click(screen.getByRole("checkbox", { name: "仅采集新闻" }));
+    expect(select).toBeEnabled();
     expect(select).toHaveValue("light");
     fireEvent.change(select, { target: { value: "heavy" } });
     fireEvent.click(await screen.findByText("重新生成"));
     await waitFor(() => expect(bodies).toHaveLength(1));
     expect(bodies[0].evaluation_tier).toBe("heavy");
+    expect(bodies[0]).not.toHaveProperty("skip_agent");
   });
 
   it("生成期间显示并锁定后端档位", async () => {
@@ -204,7 +207,7 @@ describe("MorningReportPage", () => {
     expect(select).toHaveValue("medium");
   });
 
-  it("仅采集新闻默认关闭，启用后禁用评估档位并提交跳过 Agent", async () => {
+  it("仅采集新闻默认选中，禁用评估档位并提交跳过 Agent", async () => {
     const bodies: Array<Record<string, unknown>> = [];
     const base = makeFetchMock();
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -216,8 +219,7 @@ describe("MorningReportPage", () => {
     }));
     renderPage();
     const checkbox = screen.getByRole("checkbox", { name: "仅采集新闻" });
-    expect(checkbox).not.toBeChecked();
-    fireEvent.click(checkbox);
+    expect(checkbox).toBeChecked();
     expect(screen.getByLabelText("评估档位")).toBeDisabled();
     fireEvent.click(await screen.findByText("重新生成"));
     await waitFor(() => expect(bodies).toHaveLength(1));
@@ -590,10 +592,14 @@ it("首份晨报发布后切换到当日正文及重新生成", async () => {
   renderPage();
   expect(await screen.findByText("今日尚未发布")).toBeInTheDocument();
   expect(screen.queryByText("今天值得关注的事。")).not.toBeInTheDocument();
+  expect(screen.getByRole("checkbox", { name: "仅采集新闻" })).toBeChecked();
   fireEvent.click(screen.getByRole("button", { name: "生成今日晨报" }));
   expect(await screen.findByText("今天值得关注的事。")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "重新生成" })).toBeInTheDocument();
-  expect(fetchMock).toHaveBeenCalledWith("/api/morning/regenerate", expect.objectContaining({ method: "POST" }));
+  expect(fetchMock).toHaveBeenCalledWith("/api/morning/regenerate", expect.objectContaining({
+    method: "POST",
+    body: expect.stringContaining('"skip_agent":true'),
+  }));
   expect(fetchMock.mock.calls.some(([input]) => String(input) === "/api/morning/report")).toBe(false);
 });
 

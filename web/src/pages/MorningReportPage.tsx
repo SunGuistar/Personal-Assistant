@@ -152,7 +152,7 @@ function GenerationActions({ running, runId, runStatus, published, lockedTier, o
   const [busy, setBusy] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [tier, setTier] = useState<EvaluationTier>("light");
-  const [skipAgent, setSkipAgent] = useState(false);
+  const [skipAgent, setSkipAgent] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   useEffect(() => {
     if (!running) setStopping(false); // 任务离开活动态后复位停止按钮

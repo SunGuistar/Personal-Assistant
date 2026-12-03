@@ -155,7 +155,7 @@ Windows 一键启动：双击桌面快捷方式 → Python 启动器就绪后打
 
 2026-12-01 起，当前晨报合并目标分析与行动建议，生成、评估和修正的个人依据范围见[现行规格](../app/morning_report/docs/product-specs/personal-review.md)。
 
-手动生成支持勾选「仅采集新闻」，跳过个人记录读取及 Agent 处理。有可读资讯时发布纯新闻版晨报。详见[生成与重新生成规格](../app/morning_report/docs/product-specs/report-generation.md)。
+手动生成默认勾选「仅采集新闻」，跳过个人记录读取及 Agent 处理。有可读资讯时发布纯新闻版晨报。取消勾选可生成含个人建议的晨报。详见[生成与重新生成规格](../app/morning_report/docs/product-specs/report-generation.md)。
 
 本节记录 V2 业务基线。自 V3 T01 起，晨报仅手动生成，退役自动生成、独立采集和重新组装。当日正文及跨日生成规则见[晨报 V3 产品规格](../app/morning_report/docs/product-specs/index.md)。
 
